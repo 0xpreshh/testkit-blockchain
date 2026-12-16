@@ -950,3 +950,60 @@ fn audit_qualified_and_aliased_address_fixture() {
         "{stdout}"
     );
 }
+
+#[test]
+fn completions_cover_public_options_and_values_when_generated_for_each_shell() {
+    for shell in ["bash", "zsh"] {
+        let output = run_cli(&["completions", shell]);
+        let script = String::from_utf8_lossy(&output.stdout);
+
+        assert!(output.status.success(), "{shell} exited {}", output.status);
+        assert!(output.stderr.is_empty(), "{shell} wrote to stderr");
+        for expected in [
+            "--no-color",
+            "--version",
+            "--exclude-rule",
+            "--auth-mode",
+            "--format",
+            "missing-require-auth",
+            "unchecked-i128-arithmetic",
+            "missing-ttl-bump",
+            "root-only",
+            "lcov",
+        ] {
+            assert!(script.contains(expected), "{shell} lacks {expected:?}");
+        }
+        assert!(
+            !script.contains("limits-probe") && !script.contains("limits__probe"),
+            "{shell} exposes the hidden command"
+        );
+    }
+}
+
+#[test]
+fn bash_completions_have_a_branch_for_every_command_state_when_generated() {
+    let output = run_cli(&["completions", "bash"]);
+    let script = String::from_utf8_lossy(&output.stdout);
+    let branches: std::collections::HashSet<&str> = script
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix(')'))
+        .collect();
+    let states: Vec<&str> = script
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("cmd=\"")?.strip_suffix('"'))
+        .filter(|state| !state.is_empty())
+        .collect();
+
+    assert!(!states.is_empty(), "no command states:\n{script}");
+    for state in states {
+        assert!(branches.contains(state), "no branch for {state:?}");
+    }
+}
+
+#[test]
+fn completions_exit_with_a_usage_error_when_the_shell_is_unsupported() {
+    let output = run_cli(&["completions", "fish"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}

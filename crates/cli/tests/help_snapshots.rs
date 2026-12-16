@@ -21,6 +21,8 @@ const CASES: &[(&str, &[&str])] = &[
     ("limits-short", &["limits", "-h"]),
     ("audit", &["audit", "--help"]),
     ("audit-short", &["audit", "-h"]),
+    ("completions", &["completions", "--help"]),
+    ("completions-short", &["completions", "-h"]),
 ];
 
 fn snapshot_path(name: &str) -> PathBuf {
@@ -116,7 +118,7 @@ fn listed_subcommands() -> Vec<String> {
 #[test]
 fn every_listed_subcommand_has_a_help_snapshot() {
     let subcommands = listed_subcommands();
-    assert_eq!(subcommands, ["coverage", "limits", "audit"]);
+    assert_eq!(subcommands, ["coverage", "limits", "audit", "completions"]);
     for name in &subcommands {
         for flag in ["--help", "-h"] {
             assert!(

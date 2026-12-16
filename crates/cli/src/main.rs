@@ -1,7 +1,7 @@
 mod commands;
 
 use clap::{ColorChoice, CommandFactory, FromArgMatches};
-use commands::{audit, coverage, limits, output::Output, Cli, Commands};
+use commands::{audit, completions, coverage, limits, output::Output, Cli, Commands};
 
 fn main() {
     let mut command = Cli::command();
@@ -25,6 +25,7 @@ fn main() {
                 std::process::exit(audit::INVALID_INPUT_EXIT_CODE)
             }
         },
+        Commands::Completions(args) => completions::run(args),
         Commands::LimitsProbe(args) => match limits::run_probe(args) {
             Ok(true) => Ok(()),
             Ok(false) => std::process::exit(limits::PROBE_REJECTED_EXIT_CODE),

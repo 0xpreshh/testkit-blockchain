@@ -1,0 +1,14 @@
+Print a Bash or Zsh completion script to stdout
+
+Usage: soroban-testkit completions [OPTIONS] <SHELL>
+
+Arguments:
+  <SHELL>  Shell to generate the script for [possible values: bash, zsh]
+
+Options:
+      --no-color  Never emit ANSI color codes, here or from tools this command runs
+                  (e.g. cargo). Same as setting the `NO_COLOR` environment variable
+  -q, --quiet     Print only results and errors; suppress advisory notes. Cannot be
+                  combined with --verbose
+  -v, --verbose   Print extra diagnostics (commands run, files scanned) to stderr
+  -h, --help      Print help (see more with '--help')
