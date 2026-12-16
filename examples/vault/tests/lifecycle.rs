@@ -1,12 +1,15 @@
 //! Integration coverage for the vault's authorized deposit and withdrawal
 //! lifecycle: balances, emitted events, and the owner-only auth gate.
 
-use soroban_sdk::testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::testutils::{Address as _, EnvTestConfig, Events as _, MockAuth, MockAuthInvoke};
 use soroban_sdk::{Address, Env, Event as _, IntoVal};
 use vault::{Deposited, Vault, VaultClient, Withdrawn};
 
 fn setup() -> (Env, Address, Address) {
-    let env = Env::default();
+    // No drop snapshots: events are asserted explicitly in the tests.
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
     let owner = Address::generate(&env);
     let vault_id = env.register(Vault, ());
     VaultClient::new(&env, &vault_id).initialize(&owner);
