@@ -4,7 +4,7 @@
 //! Bounded scope (documented here so future edits stay green):
 //! - The `## Example` Rust block is tagged ` ```rust `, so it is compiled
 //!   and run as a doctest through `crates/testkit/src/lib.rs`
-//!   (`#![doc = include_str!("../../../README.md")]`). The test below pins
+//!   (which includes the manifest's `readme`). The test below pins
 //!   the fence language and the doctest markers; `cargo test --doc` runs it.
 //! - `sh` blocks that need no network, no `cargo-llvm-cov`, and no
 //!   prebuilt `.wasm` are executed here via the real binary
@@ -104,7 +104,7 @@ fn readme_rust_example_is_an_explicit_doctest() {
     // The doctest mechanism: lib.rs includes the whole README as crate docs.
     let lib_rs = read("crates/testkit/src/lib.rs");
     assert!(
-        lib_rs.contains("#![doc = include_str!(\"../../../README.md\")]"),
+        lib_rs.contains("env!(\"CARGO_PKG_README\")"),
         "crates/testkit/src/lib.rs must include README.md so `cargo test --doc` executes its Rust blocks"
     );
 

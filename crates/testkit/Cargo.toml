@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+# Outside the package root, so Cargo copies it into the published archive.
+# `src/lib.rs` includes it through `CARGO_PKG_README`.
+readme = "../../README.md"
 keywords = ["soroban", "testing", "contracts", "stellar", "wasm"]
 categories = ["development-tools::testing"]
 exclude = ["tests/**"]
