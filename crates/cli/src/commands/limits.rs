@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -341,6 +342,10 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     })?;
     let scratch = ProbeScratch::create()?;
     let mut failure_kinds: BTreeMap<u32, ProbeExit> = BTreeMap::new();
+    // Names the current search phase (ladder / refinement / verification)
+    // for verbose diagnostics.
+    let phase = Cell::new("ladder");
+    let phase_interval = Cell::new(String::new());
 
     // Runs one batch of probes concurrently, then logs them in ramp order.
     // Returns `None` when the run is cancelled before the batch starts.
@@ -369,7 +374,9 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
             let result = result?;
             let value = plan.value_at(*index);
             out.detail(format!(
-                "probe {}={value}: {}",
+                "phase={}{} probe {}={value}: {}",
+                phase.get(),
+                phase_interval.get(),
                 args.ramp,
                 result.outcome.label()
             ));
@@ -404,6 +411,12 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     };
 
     // Find a failing upper bound by doubling. A Vec ramp stops at its item cap.
+    phase.set("ladder");
+    phase_interval.set(format!(
+        " [{}..={}]",
+        plan.value_at(if ENABLE_ZERO_PROBE { 0 } else { 1 }),
+        plan.value_at(ceiling_index)
+    ));
     let (ladder_ok, ladder_failed) =
         match find_ladder_bounds(args.jobs, ceiling_index, &mut probe_batch)? {
             Search::Done(bounds) => bounds,
@@ -431,6 +444,12 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     // tighter bound, if we found one.
     let mut best = last_ok;
     if let Some(hi_start) = ladder_failed {
+        phase.set("refinement");
+        phase_interval.set(format!(
+            " [{}..={}]",
+            plan.value_at(last_ok),
+            plan.value_at(hi_start)
+        ));
         best = match refine_boundary(last_ok, hi_start, args.jobs, &mut probe_batch)? {
             Search::Done(boundary) => boundary,
             Search::Cancelled { last_ok } => {
@@ -439,15 +458,21 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         };
 
         // Monotonicity sampling (issue #186) after refinement
-        if !CANCELLED.load(Ordering::Relaxed)
-            && !sample_monotonicity(best, hi_start, 3, &mut probe_batch)?
-        {
-            eprintln!(
-                "warning: potential non-monotonic behavior detected: {} failed between known-success {} and known-failure {}",
-                args.ramp,
+        if !CANCELLED.load(Ordering::Relaxed) {
+            phase.set("verification");
+            phase_interval.set(format!(
+                " [{}..={}]",
                 plan.value_at(best),
                 plan.value_at(hi_start)
-            );
+            ));
+            if !sample_monotonicity(best, hi_start, 3, &mut probe_batch)? {
+                eprintln!(
+                    "warning: potential non-monotonic behavior detected: {} failed between known-success {} and known-failure {}",
+                    args.ramp,
+                    plan.value_at(best),
+                    plan.value_at(hi_start)
+                );
+            }
         }
     }
 
