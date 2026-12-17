@@ -47,7 +47,8 @@ Proposals falling into these categories will be declined with an explanation poi
   is currently latest on crates.io (independent of the pinned version in
   `Cargo.toml`), so a breaking upstream release is caught before it shows up
   in a contributor's PR. It opens an issue automatically if it fails; it
-  never blocks a PR.
+  never blocks a PR. This job and the nightly toolchain check run only on
+  the weekly schedule and manual dispatch, not on pushes or pull requests.
 - Docs are also built the way docs.rs builds them (`make docsrs`), from the
   `[package.metadata.docs.rs]` table in `crates/testkit/Cargo.toml`: one host
   target and `--cfg docsrs`. Change both together.

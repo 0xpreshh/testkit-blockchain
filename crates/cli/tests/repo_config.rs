@@ -331,10 +331,6 @@ fn ci_default_token_is_read_only_and_only_the_scheduled_job_writes() {
                 body.contains("    permissions:\n      contents: read\n      issues: write\n"),
                 "`{id}` must declare its own write scope:\n{body}"
             );
-            assert!(
-                body.contains("if: github.event_name != 'pull_request'"),
-                "`{id}` must never run on pull requests:\n{body}"
-            );
         } else {
             assert!(
                 permission_keys(body).is_empty(),
@@ -342,6 +338,76 @@ fn ci_default_token_is_read_only_and_only_the_scheduled_job_writes() {
             );
         }
     }
+}
+
+#[test]
+fn compatibility_jobs_run_only_on_schedule_and_manual_dispatch() {
+    let ci = read(".github/workflows/ci.yml");
+    assert!(ci.contains("on:\n  push:\n    branches: [main]\n  pull_request:\n"));
+    assert!(ci.contains("\n  workflow_dispatch: {}\n"));
+
+    let truth_table = [
+        ("push", false),
+        ("pull_request", false),
+        ("schedule", true),
+        ("workflow_dispatch", true),
+    ];
+    let mut guarded = 0;
+    for (id, body) in jobs(&ci) {
+        let guard = body.lines().find_map(|l| l.strip_prefix("    if: "));
+        if !id.starts_with("scheduled-") {
+            assert!(guard.is_none(), "`{id}` must stay unconditional");
+            continue;
+        }
+        let guard = guard.unwrap_or_else(|| panic!("`{id}` has no event guard"));
+        guarded += 1;
+        for (event, expected) in truth_table {
+            let term = format!("github.event_name == '{event}'");
+            assert_eq!(
+                guard.split(" || ").any(|t| t == term),
+                expected,
+                "`{id}` guard `{guard}` is wrong for `{event}`"
+            );
+        }
+    }
+    assert_eq!(guarded, 2, "expected both compatibility jobs");
+}
+
+/// Lines of the named step, without its `- name:` header.
+fn step_body<'a>(yml: &'a str, name: &str) -> Vec<&'a str> {
+    let header = format!("      - name: {name}");
+    let mut lines = yml.lines();
+    assert!(lines.any(|l| l == header), "missing step `{name}`");
+    lines
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .collect()
+}
+
+#[test]
+fn unix_script_steps_use_bash_and_windows_offline_step_keeps_powershell() {
+    let ci = read(".github/workflows/ci.yml");
+    for name in [
+        "Rust edition policy (see CONTRIBUTING.md)",
+        "Library and CLI stay decoupled (see ARCHITECTURE.md)",
+        "testutils stays out of the example's normal dependency graph",
+        "Workflow token permissions are least-privilege (see CONTRIBUTING.md)",
+        "Workspace package inventory matches cargo metadata (see ARCHITECTURE.md)",
+        "Validate soroban-testkit package contents",
+    ] {
+        assert!(
+            step_body(&ci, name).contains(&"        shell: bash -e {0}"),
+            "step `{name}` must run under Bash without pipefail"
+        );
+    }
+
+    let offline = step_body(
+        &ci,
+        "Verify tests and CLI work without network access (Windows)",
+    );
+    assert!(offline
+        .iter()
+        .all(|l| !l.trim_start().starts_with("shell:")));
+    assert!(offline.iter().any(|l| l.contains("$env:CARGO_NET_OFFLINE")));
 }
 
 #[test]

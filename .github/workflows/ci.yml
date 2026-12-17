@@ -36,7 +36,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The script steps below are Bash; Windows would default to PowerShell.
+      # `bash -e {0}` is the Linux/macOS default. Plain `bash` adds pipefail,
+      # which can hide a `grep -q` match when the writer gets SIGPIPE.
       - name: Rust edition policy (see CONTRIBUTING.md)
+        shell: bash -e {0}
         run: |
           status=0
           if ! grep -qxF 'edition = "2021"' Cargo.toml; then
@@ -51,6 +55,7 @@ jobs:
           done
           exit $status
       - name: Library and CLI stay decoupled (see ARCHITECTURE.md)
+        shell: bash -e {0}
         run: |
           status=0
           if cargo tree -p soroban-testkit -e normal --prefix none | grep -q '^soroban-testkit-cli v'; then
@@ -63,6 +68,7 @@ jobs:
           fi
           exit $status
       - name: testutils stays out of the example's normal dependency graph
+        shell: bash -e {0}
         run: |
           # Issue #227: feature boundaries.
           # `examples/vault` is compiled to wasm by the CLI's integration
@@ -77,6 +83,7 @@ jobs:
           fi
           exit $status
       - name: Workflow token permissions are least-privilege (see CONTRIBUTING.md)
+        shell: bash -e {0}
         run: |
           status=0
           for workflow in .github/workflows/*.yml; do
@@ -91,18 +98,19 @@ jobs:
           done
           exit $status
       - name: Workspace package inventory matches cargo metadata (see ARCHITECTURE.md)
+        shell: bash -e {0}
         run: |
           # Issue #259: Workspace package inventory validation
           # Verify that documented packages/examples in ARCHITECTURE.md match actual workspace
           status=0
-          cargo metadata --format-version 1 --offline 2>/dev/null | jq -r '.packages[] | select(.source == null) | .name' | sort > /tmp/actual_packages.txt
+          cargo metadata --format-version 1 --offline 2>/dev/null | jq -r '.packages[] | select(.source == null) | .name' | tr -d '\r' | sort > /tmp/actual_packages.txt
 
           # Check that we have exactly the documented workspace members
           expected=$'soroban-testkit\nsoroban-testkit-cli\nvault'
           expected="soroban-testkit
           soroban-testkit-cli
           vault"
-          echo "$expected" | sort > /tmp/expected_packages.txt
+          echo "$expected" | tr -d '\r' | sort > /tmp/expected_packages.txt
 
           if ! diff -q /tmp/expected_packages.txt /tmp/actual_packages.txt >/dev/null 2>&1; then
             echo "::error::Workspace packages don't match ARCHITECTURE.md. Expected:"
@@ -153,6 +161,7 @@ jobs:
           cargo test --workspace --offline
           cargo run --offline -p soroban-testkit-cli -- --help
       - name: Validate soroban-testkit package contents
+        shell: bash -e {0}
         run: |
           files="$(cargo package -p soroban-testkit --list)"
           if printf '%s\n' "$files" | grep -q '^tests/'; then
@@ -325,7 +334,7 @@ jobs:
     # considers latest, independent of the pinned version in Cargo.toml, so a
     # breaking upstream release is caught before a contributor hits it in a
     # PR. Also runnable on demand from the Actions tab.
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # `issues: write` is needed only by the failure step below, which opens
     # a tracking issue. This job never runs on pull_request, so PR code never
@@ -392,7 +401,7 @@ jobs:
     # release toolchain. Runs on-demand and weekly so we catch incompatibilities
     # before a contributor hits them, but don't spam noise weekly if stable
     # just works fine.
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # The repository pins stable in rust-toolchain.toml. Force the nightly
     # override for this job so rustup does not reinstall stable's wasm target
