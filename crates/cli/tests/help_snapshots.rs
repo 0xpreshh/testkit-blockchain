@@ -50,7 +50,8 @@ fn help(args: &[&str]) -> String {
 
 #[test]
 fn help_output_matches_snapshots() {
-    let update = std::env::var_os("UPDATE_HELP_SNAPSHOTS").is_some();
+    // Only an explicit "1" opts in; unset, empty and "0" keep comparison active.
+    let update = std::env::var("UPDATE_HELP_SNAPSHOTS").as_deref() == Ok("1");
     let mut mismatched = Vec::new();
 
     for (name, args) in CASES {
