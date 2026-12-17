@@ -83,6 +83,14 @@ pub struct AuditArgs {
         verbatim_doc_comment
     )]
     exclude: Vec<String>,
+    /// Display-only path reported for findings when PATH is `-`. Never
+    /// opened on the filesystem. Rejected for filesystem input
+    #[arg(long = "stdin-name", value_name = "NAME", verbatim_doc_comment)]
+    stdin_name: Option<String>,
+    /// List built-in audit rules and their IDs, then exit. Reads no
+    /// source files and works in an empty directory
+    #[arg(long = "list-rules", verbatim_doc_comment)]
+    list_rules: bool,
 }
 
 /// The audit rules, by the ID each finding reports.
@@ -124,6 +132,24 @@ impl Rule {
             Rule::UncheckedStorageUnwrap => "unchecked-storage-unwrap",
             Rule::UnusedCheckedArithmetic => "unused-checked-arithmetic",
             Rule::LegacyEventPublish => "legacy-event-publish",
+        }
+    }
+
+    /// Concise description used by `--list-rules`.
+    pub fn description(self) -> &'static str {
+        match self {
+            Rule::MissingRequireAuth => {
+                "An entry point's Address parameter that is never checked with require_auth"
+            }
+            Rule::UncheckedI128Arithmetic => "Raw `+ - * /` on an i128 value",
+            Rule::MissingTtlBump => "A persistent/temporary storage read with no extend_ttl",
+            Rule::UncheckedStorageUnwrap => "A persistent/temporary storage get unwrapped directly",
+            Rule::UnusedCheckedArithmetic => {
+                "A checked_ arithmetic result discarded as a statement"
+            }
+            Rule::LegacyEventPublish => {
+                "A direct `env.events().publish(...)` call, the legacy SDK event API"
+            }
         }
     }
 }
@@ -376,6 +402,19 @@ struct Finding {
 /// operator for arithmetic, so a doc comment or attribute above a function
 /// never moves the reported line.
 pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
+    if args.list_rules {
+        for rule in Rule::ALL.into_iter().chain(Rule::OPT_IN) {
+            println!("{}\t{}", rule.id(), rule.description());
+        }
+        return Ok(AuditStatus::Pass);
+    }
+    if args.stdin_name.is_some() && args.path != Path::new("-") {
+        usage_error(
+            "--stdin-name is a display name for stdin input; pass PATH `-` \
+             or drop --stdin-name"
+                .to_string(),
+        );
+    }
     let rules =
         selected_rules(&args.rules, &args.exclude_rules).unwrap_or_else(|msg| usage_error(msg));
     // Opt-in rules are outside Rule::ALL, so naming one makes the length
@@ -399,7 +438,8 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         std::io::stdin()
             .read_to_string(&mut src)
             .map_err(|err| CliError(format!("failed to read stdin: {err}")))?;
-        audit_source(&src, "<stdin>", &rules, &mut findings, &mut skipped);
+        let display = args.stdin_name.as_deref().unwrap_or("<stdin>");
+        audit_source(&src, display, &rules, &mut findings, &mut skipped);
     } else {
         // WalkDir yields a missing root as an Err entry, which the
         // filter_map below would drop, so a typo'd PATH would otherwise
