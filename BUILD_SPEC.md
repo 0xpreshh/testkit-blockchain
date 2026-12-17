@@ -137,12 +137,14 @@ The crate must have **zero non-dev network dependencies** and must compile for t
 ### 3a. Resource probing vs. benchmark-framework scope
 
 **What resource probing is:**
-The CLI's `limits` subcommand (`soroban-testkit limits`) is a *resource probe*, not a benchmark harness. It answers the question "what is the maximum input size (e.g. recipient count, entry count) at which this contract function still fits within Soroban's execution budget?" by invoking the contract with increasing parameter values until it exceeds the resource limit, then reporting the last successful value together with its instruction count, memory bytes, and transaction size.
+The CLI's `limits` subcommand (`soroban-testkit limits`) is a *resource probe*, not a benchmark harness. It answers the question "what is the maximum input size (e.g. recipient count, entry count) at which this contract function still fits within Soroban's execution budget?" by invoking the contract with increasing parameter values until it exceeds the resource limit, then reporting the last successful value together with its instruction count and memory bytes.
 
 **What resource probing measures:**
 - The ceiling of a ramped parameter before the Soroban resource limit is breached.
-- Instruction count, memory bytes, and transaction size at that ceiling — the same resource dimensions Soroban's validators enforce.
+- Instruction count and memory bytes at that ceiling — the two resource dimensions this native probe reads from the local host budget.
 - Whether a specific entry point consistently fits within budget across a range of inputs.
+
+Ledger read/write counts and transaction size are not measured: they come from a transaction's simulated resource footprint on the network side, which this native probe deliberately does not produce (that would require the network-dependent `stellar contract invoke` simulation path). The report also distinguishes a measured failure (a probe exceeded a resource limit) from a search cap (every probe through the search ceiling succeeded, so the ceiling is not a measured maximum).
 
 **What resource probing does not provide:**
 - Wall-clock timing or CPU-cycle measurements.
@@ -594,7 +596,7 @@ soroban-testkit limits --contract <path-to-wasm> --fn <name> --ramp <param> [--s
 
 `--start <n>` (default 0) and `--step <n>` (default 1) choose the ramp values: the search probes `start + k*step` for k = 0, 1, 2, 4, and so on, so a negative `--step` probes downwards. Both must fit the ramp parameter's type, and `--step` cannot exceed that type's range; violations are refused before any probe runs.
 
-Invokes the function with an increasing parameter (e.g. recipient count) until it exceeds resource limits, then reports the last successful value plus instruction count, ledger reads/writes, and transaction size at that point.
+Invokes the function with an increasing parameter (e.g. recipient count) until it exceeds resource limits, then reports the last successful value plus instruction count and memory bytes at that point. It does not report ledger reads/writes or transaction size, because those come from the network-side simulated transaction footprint that this native probe does not produce. The report distinguishes a measured failure (a resource limit was exceeded) from a search cap (no failing probe was observed through the search ceiling, so it is not a measured maximum).
 
 `--dry-run` loads the contract specification and prints the generated arguments for a single ramp value without invoking contract code.
 
@@ -697,8 +699,10 @@ Label taxonomy:
 | `good first issue` | Scoped, self-contained, no cross-module context needed | The acceptance criteria touch one file and one public item |
 | `help wanted` | Maintainers want outside contributors on this, regardless of difficulty | Any open issue the maintainers are not planning to pick up themselves |
 | `module/core` | Scoped to `src/core/` | Changes `TestEnv` or `TestkitError` |
+| `module/ledger` | Scoped to `src/ledger/` | Changes ledger time, clock, or sequence control |
 | `module/money` | Scoped to `src/money/` | Changes generators or `Conservation` |
 | `module/events` | Scoped to `src/events/` | Changes `EventLog` or capture |
+| `module/tokens` | Scoped to `src/tokens/` | Changes token test doubles or SAC helpers |
 | `module/auth` | Scoped to `src/auth/` | Changes `AuthMatrix` |
 | `module/ttl` | Scoped to `src/ttl/` | Changes TTL/expiry behavior |
 | `module/cli` | Scoped to `crates/cli/` | Changes a CLI subcommand |

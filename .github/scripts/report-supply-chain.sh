@@ -24,7 +24,7 @@ sanitize_summary_line() {
 append_indented_stream() {
     local limit="$1"
     local shown=0
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
         if [ "$shown" -ge "$limit" ]; then
             printf '    ... (truncated)\n' >>"$summary"
             return
@@ -102,7 +102,7 @@ else
 fi
 
 if [ -n "$log_file" ] && [ -s "$log_file" ]; then
-    total_lines="$(wc -l <"$log_file" | tr -d ' ')"
+    total_lines="$(awk 'END { print NR }' "$log_file")"
     append_summary "<details><summary>Full check output (${total_lines} lines)</summary>"
     append_summary ""
     sed -n '1,200p' "$log_file" | append_indented_stream 200

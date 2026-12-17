@@ -34,8 +34,10 @@ body:
       description: Which module does this change? Applied as a label automatically.
       options:
         - core (crates/testkit/src/core/)
+        - ledger (crates/testkit/src/ledger/)
         - money (crates/testkit/src/money/)
         - events (crates/testkit/src/events/)
+        - tokens (crates/testkit/src/tokens/)
         - auth (crates/testkit/src/auth/)
         - ttl (crates/testkit/src/ttl/)
         - cli (crates/cli/)

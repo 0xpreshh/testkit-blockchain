@@ -34,8 +34,10 @@ jobs:
           script: |
             const LABELS = {
               'core (crates/testkit/src/core/)': 'module/core',
+              'ledger (crates/testkit/src/ledger/)': 'module/ledger',
               'money (crates/testkit/src/money/)': 'module/money',
               'events (crates/testkit/src/events/)': 'module/events',
+              'tokens (crates/testkit/src/tokens/)': 'module/tokens',
               'auth (crates/testkit/src/auth/)': 'module/auth',
               'ttl (crates/testkit/src/ttl/)': 'module/ttl',
               'cli (crates/cli/)': 'module/cli',
