@@ -90,6 +90,7 @@ A thin layer over the library, structured as one file per subcommand under
 | `coverage` | Runs and reports test coverage for a contract crate |
 | `limits` | Builds a contract to `wasm32v1-none` and checks it against Soroban resource limits (this is what depends on `examples/vault`) |
 | `audit` | Runs the auth/event/TTL assertion suite against a contract as a single pass |
+| `completions` | Prints a Bash or Zsh completion script generated from the command definitions |
 
 `main.rs` wires subcommands to `clap`'s derive API and nothing else — CLI
 argument parsing and output formatting live in `commands/`, and any logic

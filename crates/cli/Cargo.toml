@@ -16,6 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+# Pinned: 4.6.1 to 4.6.12 emit Bash scripts that cannot complete subcommand
+# options when the binary name contains `-`.
+clap_complete = "=4.6.0"
 soroban-sdk = { workspace = true, features = ["testutils"] }
 soroban-spec = "27.0.6"
 syn = { version = "3.0.5", features = ["full", "visit"] }

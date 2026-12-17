@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod completions;
 pub mod coverage;
 pub mod limits;
 pub mod output;
@@ -108,6 +109,17 @@ pub enum Commands {
     /// missing or unreadable, or, with --strict, a file that fails to parse.
     #[command(verbatim_doc_comment)]
     Audit(audit::AuditArgs),
+    /// Print a Bash or Zsh completion script to stdout
+    ///
+    /// Nothing is installed and no shell profile is read or changed. Save the
+    /// output where your shell loads completions, for example:
+    ///
+    ///   soroban-testkit completions bash > soroban-testkit.bash
+    ///     then `source soroban-testkit.bash`
+    ///   soroban-testkit completions zsh > _soroban-testkit
+    ///     then move it into a directory on `$fpath`
+    #[command(verbatim_doc_comment)]
+    Completions(completions::CompletionsArgs),
     /// Hidden: runs a single limits probe in its own process. See
     /// `limits::run`'s doc comment for why.
     #[command(name = "__limits-probe", hide = true)]
