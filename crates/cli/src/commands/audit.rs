@@ -3,11 +3,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
-use proc_macro2::Span;
+use proc_macro2::{LineColumn, Span};
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat, Signature, Type,
-    Visibility,
+    Attribute, BinOp, Block, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat,
+    Signature, Type, Visibility,
 };
 use walkdir::{self, WalkDir};
 
@@ -94,13 +94,19 @@ pub enum Rule {
     UncheckedI128Arithmetic,
     /// A persistent/temporary storage read with no extend_ttl
     MissingTtlBump,
+    /// A persistent/temporary storage get unwrapped directly
+    UncheckedStorageUnwrap,
+    /// A checked_ arithmetic result discarded as a statement
+    UnusedCheckedArithmetic,
 }
 
 impl Rule {
-    const ALL: [Rule; 3] = [
+    const ALL: [Rule; 5] = [
         Rule::MissingRequireAuth,
         Rule::UncheckedI128Arithmetic,
         Rule::MissingTtlBump,
+        Rule::UncheckedStorageUnwrap,
+        Rule::UnusedCheckedArithmetic,
     ];
 
     /// The rule ID used in findings and accepted by --rule/--exclude-rule.
@@ -109,6 +115,8 @@ impl Rule {
             Rule::MissingRequireAuth => "missing-require-auth",
             Rule::UncheckedI128Arithmetic => "unchecked-i128-arithmetic",
             Rule::MissingTtlBump => "missing-ttl-bump",
+            Rule::UncheckedStorageUnwrap => "unchecked-storage-unwrap",
+            Rule::UnusedCheckedArithmetic => "unused-checked-arithmetic",
         }
     }
 }
@@ -314,6 +322,8 @@ struct Finding {
     /// See [`finding_path`].
     file: String,
     line: usize,
+    /// One-based column of the operator, for arithmetic findings (#638)
+    column: Option<usize>,
     rule: &'static str,
     severity: &'static str,
     message: String,
@@ -445,8 +455,9 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         out.note(format!("audit: no findings.{skipped_note} {DISCLAIMER}"));
     } else {
         for finding in &findings {
+            let column = finding.column.map(|c| format!(":{c}")).unwrap_or_default();
             println!(
-                "{}:{}: [{}] {}: {}",
+                "{}:{}{column}: [{}] {}: {}",
                 finding.file, finding.line, finding.severity, finding.rule, finding.message
             );
         }
@@ -538,7 +549,7 @@ fn collect_sources(root: &Path, filter: &PathFilter) -> Result<Collection, CliEr
 /// [`AUDIT_JSON_SCHEMA_VERSION`]:
 ///
 /// ```json
-/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
+/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"column":null,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
 /// ```
 ///
 /// `rules` lists the rules that ran (see `--rule`/`--exclude-rule`) and
@@ -549,9 +560,10 @@ fn render_json(findings: &[Finding], skipped: &[Skipped], rules: &[Rule]) -> Str
         .iter()
         .map(|finding| {
             format!(
-                "{{\"file\":{},\"line\":{},\"severity\":{},\"rule\":{},\"message\":{}}}",
+                "{{\"file\":{},\"line\":{},\"column\":{},\"severity\":{},\"rule\":{},\"message\":{}}}",
                 json_string(&finding.file),
                 finding.line,
+                finding.column.map_or("null".to_string(), |column| column.to_string()),
                 json_string(finding.severity),
                 json_string(finding.rule),
                 json_string(&finding.message),
@@ -883,6 +895,8 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         let suppressed = has_auth_suppression(&node.attrs);
         self.audit_function(&node.sig, &node.block, line, false, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
+        self.audit_storage_unwraps(&node.block);
+        self.audit_unused_checked_arithmetic(&node.sig, &node.block);
         // Continues into nested items, which are audited as their own functions
         visit::visit_item_fn(self, node);
     }
@@ -911,6 +925,8 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         let suppressed = self.contract_impl_suppressed || has_auth_suppression(&node.attrs);
         self.audit_function(&node.sig, &node.block, line, entry_point, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
+        self.audit_storage_unwraps(&node.block);
+        self.audit_unused_checked_arithmetic(&node.sig, &node.block);
         visit::visit_impl_item_fn(self, node);
     }
 }
@@ -964,6 +980,7 @@ impl FunctionVisitor<'_> {
         let mut storage_visitor = StorageAccessVisitor {
             storage_type: None,
             has_extend_ttl: false,
+            handles: HashMap::new(),
         };
         storage_visitor.visit_block(body);
 
@@ -986,6 +1003,7 @@ impl FunctionVisitor<'_> {
         self.findings.push(Finding {
             file: self.path.clone(),
             line,
+            column: None,
             rule,
             severity,
             message,
@@ -1053,10 +1071,10 @@ fn fn_line(sig: &Signature) -> usize {
     sig.fn_token.span.start().line
 }
 
-/// The 1-based line of an arithmetic operator, which is where arithmetic
-/// findings point. Read from the operator's own span (#153), not from a
-/// token stream.
-fn op_line(op: &BinOp) -> usize {
+/// The start of an arithmetic operator, which is where arithmetic findings
+/// point: its 1-based line, and (#638) its column. Read from the operator's
+/// own span (#153), not from a token stream.
+fn op_start(op: &BinOp) -> LineColumn {
     let span = match op {
         BinOp::Add(token) => token.spans[0],
         BinOp::Sub(token) => token.spans[0],
@@ -1065,7 +1083,7 @@ fn op_line(op: &BinOp) -> usize {
         // `is_arithmetic` admits only the four operators above.
         _ => Span::call_site(),
     };
-    span.start().line
+    span.start()
 }
 
 /// Rule 2 uses a dedicated AST walk (rather than a text search) because
@@ -1115,9 +1133,12 @@ impl<'ast> Visit<'ast> for I128ArithmeticVisitor<'_> {
         }
         let whole = Expr::Binary(node.clone());
         if self.arithmetic_touches_i128(&whole) {
+            let start = op_start(&node.op);
             self.findings.push(Finding {
                 file: self.path.clone(),
-                line: op_line(&node.op),
+                line: start.line,
+                // proc-macro2 columns are 0-based; findings count from 1.
+                column: Some(start.column + 1),
                 rule: Rule::UncheckedI128Arithmetic.id(),
                 severity: "warning",
                 message: format!(
@@ -1307,29 +1328,269 @@ impl RequireAuthVisitor<'_> {
 struct StorageAccessVisitor {
     storage_type: Option<&'static str>,
     has_extend_ttl: bool,
+    /// Locals in scope bound to `.persistent()` or `.temporary()`, by name,
+    /// with the storage kind they read from (#640)
+    handles: HashMap<String, &'static str>,
 }
 
 impl<'ast> Visit<'ast> for StorageAccessVisitor {
     // A nested function's storage access is reported for that function only
     fn visit_item(&mut self, _node: &'ast Item) {}
 
+    // A local handle is in scope only until the end of the block declaring it
+    fn visit_block(&mut self, node: &'ast Block) {
+        let outer = self.handles.clone();
+        visit::visit_block(self, node);
+        self.handles = outer;
+    }
+
+    fn visit_local(&mut self, node: &'ast Local) {
+        // The initializer is evaluated before the new binding takes effect
+        visit::visit_local(self, node);
+        // Any binding of a name, even to an unrelated value, shadows a handle
+        let mut bound = HashSet::new();
+        extract_pat_idents(&node.pat, &mut bound);
+        for name in &bound {
+            self.handles.remove(name);
+        }
+        let kind = node
+            .init
+            .as_ref()
+            .and_then(|init| storage_handle_kind(&init.expr));
+        if let (Some(name), Some(kind)) = (single_binding_name(&node.pat), kind) {
+            self.handles.insert(name, kind);
+        }
+    }
+
     fn visit_expr(&mut self, node: &'ast Expr) {
         if let Expr::MethodCall(mc) = node {
             if mc.method == "extend_ttl" {
                 self.has_extend_ttl = true;
             }
-            // Check for .persistent().get() or .temporary().get() chain
-            if mc.method == "get" {
-                if let Expr::MethodCall(storage_call) = &*mc.receiver {
-                    if storage_call.method == "persistent" && self.storage_type.is_none() {
-                        self.storage_type = Some("persistent");
-                    } else if storage_call.method == "temporary" && self.storage_type.is_none() {
-                        self.storage_type = Some("temporary");
+            // A `get` on .persistent() or .temporary(), directly or through a handle
+            if mc.method == "get" && self.storage_type.is_none() {
+                self.storage_type = read_storage_kind(&mc.receiver, &self.handles);
+            }
+        }
+        visit::visit_expr(self, node);
+    }
+}
+
+/// The storage kind an expression is when it is `.persistent()` or
+/// `.temporary()`, looking through parentheses, groups and borrows (#640).
+fn storage_handle_kind(expr: &Expr) -> Option<&'static str> {
+    match expr {
+        Expr::MethodCall(call) if call.method == "persistent" => Some("persistent"),
+        Expr::MethodCall(call) if call.method == "temporary" => Some("temporary"),
+        Expr::Paren(p) => storage_handle_kind(&p.expr),
+        Expr::Group(g) => storage_handle_kind(&g.expr),
+        Expr::Reference(r) => storage_handle_kind(&r.expr),
+        _ => None,
+    }
+}
+
+/// The storage kind a `get` receiver reads from: a `.persistent()` or
+/// `.temporary()` call, or a local handle bound to one in scope (#640).
+fn read_storage_kind(
+    receiver: &Expr,
+    handles: &HashMap<String, &'static str>,
+) -> Option<&'static str> {
+    if let Expr::Path(path) = receiver {
+        return path
+            .path
+            .get_ident()
+            .and_then(|ident| handles.get(&ident.to_string()).copied());
+    }
+    storage_handle_kind(receiver)
+}
+
+/// The name a `let` binds when its pattern is a single identifier, with or
+/// without a type annotation.
+fn single_binding_name(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(ident) => Some(ident.ident.to_string()),
+        Pat::Type(pat_type) => single_binding_name(&pat_type.pat),
+        _ => None,
+    }
+}
+
+// ---- #641: direct unwrap of a storage get result ----------------------
+
+impl FunctionVisitor<'_> {
+    /// Rule 4 (#641): a persistent or temporary storage `get` unwrapped
+    /// directly, which panics when the entry is missing. Only that direct
+    /// chain is matched. A read stored in a binding first, `unwrap_or*`
+    /// fallbacks, and `unwrap` on an Option from anywhere else stay clean.
+    fn audit_storage_unwraps(&mut self, body: &syn::Block) {
+        if !self.runs(Rule::UncheckedStorageUnwrap) {
+            return;
+        }
+        let mut visitor = StorageUnwrapVisitor {
+            path: self.path.clone(),
+            findings: self.findings,
+        };
+        visitor.visit_block(body);
+    }
+}
+
+/// Visitor for rule 4 (#641). Nested items are skipped, since each function
+/// is audited against its own body.
+struct StorageUnwrapVisitor<'a> {
+    path: String,
+    findings: &'a mut Vec<Finding>,
+}
+
+impl<'ast> Visit<'ast> for StorageUnwrapVisitor<'_> {
+    fn visit_item(&mut self, _node: &'ast Item) {}
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == "unwrap" {
+            if let Expr::MethodCall(get) = &*node.receiver {
+                if get.method == "get" {
+                    if let Expr::MethodCall(storage) = &*get.receiver {
+                        if storage.method == "persistent" || storage.method == "temporary" {
+                            self.findings.push(Finding {
+                                file: self.path.clone(),
+                                line: node.method.span().start().line,
+                                column: None,
+                                rule: Rule::UncheckedStorageUnwrap.id(),
+                                severity: "warning",
+                                message: format!(
+                                    "unwraps a {} storage get result directly; a missing entry \
+                                     panics, so match on the Option instead",
+                                    storage.method
+                                ),
+                            });
+                        }
                     }
                 }
             }
         }
-        visit::visit_expr(self, node);
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
+// ---- #642: discarded checked arithmetic results ------------------------
+
+impl FunctionVisitor<'_> {
+    /// Rule 5 (#642): a checked arithmetic call on a known integer binding,
+    /// used as a statement so its Option result is discarded. Known integer
+    /// bindings are parameters and `let`s with an integer type (or an alias
+    /// of i128), or with an integer literal as their initializer. Other
+    /// receivers are not checked.
+    fn audit_unused_checked_arithmetic(&mut self, sig: &Signature, body: &syn::Block) {
+        if !self.runs(Rule::UnusedCheckedArithmetic) {
+            return;
+        }
+        let mut integer_bindings: HashSet<String> = HashSet::new();
+        for arg in &sig.inputs {
+            if let FnArg::Typed(pat_type) = arg {
+                if type_is_integer(&pat_type.ty, self.i128_aliases) {
+                    extract_pat_idents(&pat_type.pat, &mut integer_bindings);
+                }
+            }
+        }
+
+        let mut visitor = UnusedCheckedVisitor {
+            path: self.path.clone(),
+            fn_name: sig.ident.to_string(),
+            integer_bindings,
+            i128_aliases: self.i128_aliases,
+            findings: self.findings,
+        };
+        visitor.visit_block(body);
+    }
+}
+
+/// Visitor for rule 5 (#642). Nested items are skipped, since each function
+/// is audited against its own body.
+struct UnusedCheckedVisitor<'a> {
+    path: String,
+    fn_name: String,
+    integer_bindings: HashSet<String>,
+    i128_aliases: &'a HashSet<String>,
+    findings: &'a mut Vec<Finding>,
+}
+
+impl<'ast> Visit<'ast> for UnusedCheckedVisitor<'_> {
+    fn visit_item(&mut self, _node: &'ast Item) {}
+
+    fn visit_local(&mut self, node: &'ast Local) {
+        let mut is_integer = false;
+        if let Pat::Type(pat_type) = &node.pat {
+            if type_is_integer(&pat_type.ty, self.i128_aliases) {
+                is_integer = true;
+            }
+        }
+        if let Some(init) = &node.init {
+            if matches!(&*init.expr, Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Int(_))) {
+                is_integer = true;
+            }
+        }
+        if is_integer {
+            extract_pat_idents(&node.pat, &mut self.integer_bindings);
+        }
+        visit::visit_local(self, node);
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        // `expr;` drops the value. A tail expression, `let`, `return` or an
+        // operand of another expression keeps it, so only this shape is flagged.
+        if let syn::Stmt::Expr(Expr::MethodCall(call), Some(_)) = node {
+            let checked = matches!(
+                call.method.to_string().as_str(),
+                "checked_add"
+                    | "checked_sub"
+                    | "checked_mul"
+                    | "checked_div"
+                    | "checked_rem"
+                    | "checked_pow"
+            );
+            let on_integer = match &*call.receiver {
+                Expr::Path(p) => p
+                    .path
+                    .get_ident()
+                    .is_some_and(|ident| self.integer_bindings.contains(&ident.to_string())),
+                _ => false,
+            };
+            if checked && on_integer {
+                self.findings.push(Finding {
+                    file: self.path.clone(),
+                    line: call.method.span().start().line,
+                    column: None,
+                    rule: Rule::UnusedCheckedArithmetic.id(),
+                    severity: "warning",
+                    message: format!(
+                        "fn {} discards the result of {}; an overflow would go unnoticed, \
+                         so assign it or match on the Option",
+                        self.fn_name, call.method
+                    ),
+                });
+            }
+        }
+        visit::visit_stmt(self, node);
+    }
+}
+
+/// Whether a type is a primitive integer or an alias of i128 (see
+/// [`type_is_i128`]). References are looked through, as in the other type
+/// checks.
+fn type_is_integer(ty: &Type, aliases: &HashSet<String>) -> bool {
+    match ty {
+        Type::Reference(r) => type_is_integer(&r.elem, aliases),
+        Type::Group(g) => type_is_integer(&g.elem, aliases),
+        Type::Paren(p) => type_is_integer(&p.elem, aliases),
+        Type::Path(p) => {
+            type_is_i128(ty, aliases)
+                || p.path.segments.last().is_some_and(|seg| {
+                    [
+                        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
+                        "u128", "usize",
+                    ]
+                    .contains(&seg.ident.to_string().as_str())
+                })
+        }
+        _ => false,
     }
 }
 
@@ -1349,6 +1610,7 @@ mod tests {
         let findings = vec![Finding {
             file: "src/lib.rs".to_string(),
             line: 7,
+            column: None,
             rule: "missing-require-auth",
             severity: "warning",
             message: "fn pay takes Address parameter(s) [\"from\"]".to_string(),
@@ -1498,6 +1760,35 @@ fn pay(
             .map(|finding| finding.line)
             .collect();
         assert_eq!(lines, vec![6, 8], "{findings:?}");
+    }
+
+    #[test]
+    fn arithmetic_findings_report_the_operator_line_and_column() {
+        // Two expressions on one line get distinct columns (0-based 14 and 29).
+        let same_line = "fn f(a: i128, b: i128) {\n    let x = a + b; let y = a * b;\n}\n";
+        let mut findings = Vec::new();
+        audit_source(
+            same_line,
+            "test.rs",
+            &[Rule::UncheckedI128Arithmetic],
+            &mut findings,
+            &mut Vec::new(),
+        );
+        let positions: Vec<_> = findings.iter().map(|f| (f.line, f.column)).collect();
+        assert_eq!(positions, vec![(2, Some(15)), (2, Some(30))], "{findings:?}");
+
+        // A multiline expression reports the operator's own line and column.
+        let multiline = "fn pay(\n    amount: i128,\n) {\n    let first = amount\n        + 1;\n}\n";
+        let mut findings = Vec::new();
+        audit_source(
+            multiline,
+            "test.rs",
+            &[Rule::UncheckedI128Arithmetic],
+            &mut findings,
+            &mut Vec::new(),
+        );
+        let positions: Vec<_> = findings.iter().map(|f| (f.line, f.column)).collect();
+        assert_eq!(positions, vec![(5, Some(9))], "{findings:?}");
     }
 
     #[test]
@@ -1688,7 +1979,12 @@ pub fn outer(env: Env, owner: Address) {
         );
         assert_eq!(
             selected_rules(&[], &[UncheckedI128Arithmetic]).unwrap(),
-            vec![MissingRequireAuth, MissingTtlBump]
+            vec![
+                MissingRequireAuth,
+                MissingTtlBump,
+                UncheckedStorageUnwrap,
+                UnusedCheckedArithmetic
+            ]
         );
         assert_eq!(
             selected_rules(&[MissingTtlBump, MissingTtlBump], &[]).unwrap(),
@@ -1996,6 +2292,36 @@ impl Vault {
         assert_eq!(
             rules_of(src, &[Rule::MissingTtlBump]),
             vec![("missing-ttl-bump", 1)]
+        );
+    }
+
+    // ---- #640: storage reads through a local handle ---------------------
+
+    #[test]
+    fn storage_reads_through_a_local_handle_keep_their_storage_kind() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().temporary();\n    let v = store.get(&k);\n}\n";
+        let mut findings = Vec::new();
+        audit_source(src, "test.rs", &[Rule::MissingTtlBump], &mut findings, &mut Vec::new());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!((findings[0].line, findings[0].rule), (1, "missing-ttl-bump"));
+        assert!(findings[0].message.contains("from temporary storage"), "{findings:?}");
+    }
+
+    #[test]
+    fn a_handle_shadowed_by_an_unrelated_value_stops_being_tracked() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().persistent();\n    let store = Vec::new();\n    let v = store.get(0);\n}\n";
+        assert_eq!(
+            rules_of(src, &[Rule::MissingTtlBump]),
+            Vec::<(&'static str, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn extend_ttl_on_a_local_handle_satisfies_the_ttl_check() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().persistent();\n    let v = store.get(&k);\n    store.extend_ttl(&k, 1, 1);\n}\n";
+        assert_eq!(
+            rules_of(src, &[Rule::MissingTtlBump]),
+            Vec::<(&'static str, usize)>::new()
         );
     }
 
@@ -2342,5 +2668,85 @@ impl Contract {
 }
 "#;
         assert_eq!(auth_findings(src), vec![8, 9, 10, 11, 12, 13, 14]);
+    }
+
+    // ---- #641: direct unwrap of a storage get result -------------------
+
+    #[test]
+    fn direct_storage_get_unwraps_are_reported_at_the_unwrap_line_only() {
+        let direct = "fn f(env: Env) -> i128 {\n    let a = env\n        .storage()\n        .temporary()\n        .get(&K)\n        .unwrap();\n    env.storage().persistent().get::<_, i128>(&K).unwrap()\n}\n";
+        assert_eq!(
+            rules_of(direct, &[Rule::UncheckedStorageUnwrap]),
+            vec![
+                ("unchecked-storage-unwrap", 6),
+                ("unchecked-storage-unwrap", 7),
+            ]
+        );
+
+        // Fallbacks, a read held in a binding first, and unrelated Options
+        let clean = r#"
+fn f(env: Env, map: Map<u32, i128>, opt: Option<i128>) -> i128 {
+    let a = env.storage().persistent().get::<_, i128>(&K).unwrap_or(0);
+    let b = env.storage().temporary().get::<_, i128>(&K).unwrap_or_default();
+    let c = map.get(&1).unwrap();
+    let d = opt.unwrap();
+    let stored = env.storage().persistent().get::<_, i128>(&K);
+    let e = stored.unwrap();
+    a + b + c + d + e
+}
+"#;
+        assert_eq!(
+            rules_of(clean, &[Rule::UncheckedStorageUnwrap]),
+            Vec::<(&'static str, usize)>::new()
+        );
+
+        // A nested function's unwrap is reported once, for that function only,
+        // and the rule runs only when selected
+        let nested = "#[contractimpl]\nimpl C {\npub fn f(env: Env) -> i128 {\n    fn g(env: Env) -> i128 {\n        env.storage().temporary().get(&K).unwrap()\n    }\n    g(env)\n}\n}\n";
+        assert_eq!(
+            rules_of(nested, &[Rule::UncheckedStorageUnwrap]),
+            vec![("unchecked-storage-unwrap", 5)]
+        );
+        let mut all = rules_of(nested, &Rule::ALL);
+        all.sort();
+        assert_eq!(
+            all,
+            vec![("missing-ttl-bump", 4), ("unchecked-storage-unwrap", 5)]
+        );
+    }
+
+    // ---- #642: discarded checked arithmetic results --------------------
+
+    #[test]
+    fn discarded_checked_arithmetic_on_an_integer_binding_is_reported() {
+        let src = "type Balance = i128;\nfn f(a: u32, b: Balance) -> Option<u32> {\n    a.checked_add(b);\n    let s = a.checked_add(b);\n    let t: u32 = 7;\n    t.checked_sub(1);\n    let k = 3;\n    k.checked_mul(2);\n    a.checked_add(b).unwrap();\n    b.checked_rem(2);\n    a.checked_add(b)\n}\n";
+        let expected = vec![
+            ("unused-checked-arithmetic", 3),
+            ("unused-checked-arithmetic", 6),
+            ("unused-checked-arithmetic", 8),
+            ("unused-checked-arithmetic", 10),
+        ];
+        assert_eq!(rules_of(src, &[Rule::UnusedCheckedArithmetic]), expected);
+        // Only this rule can fire on this source, so the full rule set agrees
+        assert_eq!(rules_of(src, &Rule::ALL), expected);
+
+        // Receivers that are not known integers are not checked
+        let non_integer = "fn g(v: Vec<u32>, x: Foo) {\n    v.checked_add(1);\n    x.checked_sub(1);\n}\n";
+        assert_eq!(
+            rules_of(non_integer, &[Rule::UnusedCheckedArithmetic]),
+            Vec::<(&'static str, usize)>::new()
+        );
+
+        // A nested function is audited for its own bindings, once
+        let nested = "fn outer(a: u32) {\n    fn inner(b: u32) {\n        b.checked_add(1);\n    }\n    a.checked_add(1);\n}\n";
+        let mut found = rules_of(nested, &[Rule::UnusedCheckedArithmetic]);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("unused-checked-arithmetic", 3),
+                ("unused-checked-arithmetic", 5),
+            ]
+        );
     }
 }

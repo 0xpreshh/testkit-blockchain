@@ -18,10 +18,10 @@ Options:
                              combined with --verbose
       --rule <RULE>          Run only this rule (repeatable, or comma-separated). Every rule
                              named is run; rules not named are skipped. Without --rule, all
-                             rules run [possible values: missing-require-auth, unchecked-i128-arithmetic, missing-ttl-bump]
+                             rules run [possible values: missing-require-auth, unchecked-i128-arithmetic, missing-ttl-bump, unchecked-storage-unwrap, unused-checked-arithmetic]
   -v, --verbose              Print extra diagnostics (commands run, files scanned) to stderr
       --exclude-rule <RULE>  Skip this rule (repeatable, or comma-separated). Applied after
-                             --rule; naming a rule in both is an error [possible values: missing-require-auth, unchecked-i128-arithmetic, missing-ttl-bump]
+                             --rule; naming a rule in both is an error [possible values: missing-require-auth, unchecked-i128-arithmetic, missing-ttl-bump, unchecked-storage-unwrap, unused-checked-arithmetic]
       --include <GLOB>       Audit only .rs files matching this glob (repeatable, or
                              comma-separated). Globs match paths relative to PATH with `/`
                              separators: `*` and `?` stay within one path segment, `**` spans
