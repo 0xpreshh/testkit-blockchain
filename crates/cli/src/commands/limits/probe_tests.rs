@@ -300,6 +300,135 @@ fn verbose_diagnostics_are_bounded() {
     assert!(stderr.contains("child stderr truncated at 8192 bytes"));
 }
 
+ fix/limits-probe-measurement-608-609-610-611
+// --- #608: zero-length Vec ramps must not generate a throwaway element ---
+
+fn vec_of(element: ScSpecTypeDef) -> ScSpecTypeDef {
+    use soroban_sdk::xdr::ScSpecTypeVec;
+    ScSpecTypeDef::Vec(Box::new(ScSpecTypeVec {
+        element_type: Box::new(element),
+    }))
+}
+
+#[test]
+fn zero_length_vec_ramp_does_not_consume_a_generated_address() {
+    let addresses = vec_of(ScSpecTypeDef::Address);
+    let env = Env::default();
+    ramp_val(&env, &addresses, 0).unwrap();
+    let after_empty = Address::generate(&env);
+
+    let control_env = Env::default();
+    let control = Address::generate(&control_env);
+    assert_eq!(
+        after_empty, control,
+        "a zero-length ramp must not generate a throwaway element"
+    );
+}
+
+#[test]
+fn unsupported_vec_elements_are_rejected_even_at_zero_length() {
+    use soroban_sdk::xdr::ScSpecTypeMap;
+    let map = ScSpecTypeDef::Map(Box::new(ScSpecTypeMap {
+        key_type: Box::new(ScSpecTypeDef::Symbol),
+        value_type: Box::new(ScSpecTypeDef::U32),
+    }));
+    let err = ramp_val(&Env::default(), &vec_of(map), 0)
+        .expect_err("Map elements cannot be ramped");
+    assert!(err.0.contains("`Map<Symbol, u32>`"), "{err}");
+}
+
+#[test]
+fn vec_ramps_generate_exactly_n_addresses_for_n_items() {
+    use soroban_sdk::TryFromVal;
+    let addresses = vec_of(ScSpecTypeDef::Address);
+    let env = Env::default();
+    let val = ramp_val(&env, &addresses, 3).unwrap();
+    let items = SVec::<Address>::try_from_val(&env, &val).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_ne!(items.get(0), items.get(1));
+    assert_ne!(items.get(1), items.get(2));
+}
+
+// --- #609 / #610 / #611: measurement accounting, isolation, cancellation ---
+
+#[test]
+fn parse_measure_response_accepts_two_counts_and_rejects_malformed() {
+    assert_eq!(parse_measure_response("12 34\n").unwrap(), (12, 34));
+    assert!(parse_measure_response("").is_err());
+    assert!(parse_measure_response("12").is_err());
+    assert!(parse_measure_response("12 34 56").is_err());
+    assert!(parse_measure_response("nope 34").is_err());
+}
+
+#[test]
+fn cancellation_after_one_sample_stops_later_repeats() {
+    CANCELLED.store(false, Ordering::Relaxed);
+    let mut calls = 0usize;
+    let result = collect_measurements(5, || {
+        calls += 1;
+        if calls == 1 {
+            CANCELLED.store(true, Ordering::Relaxed);
+        }
+        Ok((calls as u64 * 10, calls as u64 * 2))
+    })
+    .unwrap();
+    assert!(result.is_none(), "incomplete medians must not be final");
+    assert_eq!(calls, 1, "no later sample runs after cancellation");
+    CANCELLED.store(false, Ordering::Relaxed);
+}
+
+#[test]
+fn completed_repeats_keep_the_full_summary() {
+    CANCELLED.store(false, Ordering::Relaxed);
+    let mut calls = 0usize;
+    let measured = collect_measurements(5, || {
+        calls += 1;
+        Ok((calls as u64 * 10, calls as u64 * 2))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(calls, 5);
+    assert_eq!(measured.instructions.samples, 5);
+    assert_eq!(measured.memory_bytes.samples, 5);
+    assert_eq!(measured.instructions.median, 30);
+    CANCELLED.store(false, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+#[test]
+fn measurement_abort_is_a_controlled_error_and_leaves_the_parent_alive() {
+    let temp = ProbeScratch::create().unwrap();
+    let executable = executable_script(temp.path(), "measure-abort", "exit 134");
+    let args = fixture_args();
+    let result = run_measure_process(
+        &executable,
+        &temp,
+        Path::new("fixture.wasm"),
+        &args,
+        7,
+        Duration::from_secs(5),
+    );
+    let err = result.expect_err("abort must not return costs");
+    assert!(err.0.contains("host_aborted"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_measurements_return_the_checked_resource_response() {
+    let temp = ProbeScratch::create().unwrap();
+    let executable = executable_script(temp.path(), "measure-ok", "echo '11 22'");
+    let args = fixture_args();
+    let (instructions, memory_bytes) = run_measure_process(
+        &executable,
+        &temp,
+        Path::new("fixture.wasm"),
+        &args,
+        7,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!((instructions, memory_bytes), (11, 22));
+
 #[test]
 fn probe_values_are_checked_against_public_search_bounds() {
     // Above the scalar ceiling and a negative unsigned value are rejected.
@@ -355,10 +484,27 @@ fn later_speculative_errors_do_not_replace_a_known_rejection() {
     )
     .unwrap_err();
     assert!(err.0.contains("timed out"), "{err}");
+ main
 }
 
 #[cfg(unix)]
 #[test]
+ fix/limits-probe-measurement-608-609-610-611
+fn malformed_measure_response_is_a_controlled_error() {
+    let temp = ProbeScratch::create().unwrap();
+    let executable = executable_script(temp.path(), "measure-bad", "echo oops");
+    let args = fixture_args();
+    let err = run_measure_process(
+        &executable,
+        &temp,
+        Path::new("fixture.wasm"),
+        &args,
+        7,
+        Duration::from_secs(5),
+    )
+    .expect_err("malformed response is refused");
+    assert!(err.0.contains("measurement response"), "{err}");
+
 fn concurrent_probes_use_independent_scratch_directories() {
     let host = ProbeScratch::create().unwrap();
     let a = executable_script(
@@ -379,4 +525,5 @@ fn concurrent_probes_use_independent_scratch_directories() {
     for result in results {
         assert_eq!(result.unwrap().outcome, ProbeExit::Success);
     }
+ main
 }

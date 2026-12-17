@@ -253,6 +253,10 @@ pub struct ProbeArgs {
     bool_defaults: Vec<String>,
     #[arg(long = "auth-mode", value_enum, default_value = "all")]
     auth_mode: AuthMode,
+    /// When set, print one resource measurement as `<instructions> <memory>`
+    /// after a successful invocation, for the parent's isolated measurement.
+    #[arg(long)]
+    measure: bool,
 }
 
 /// Empirically discovers a resource ceiling by invoking `--fn` with an
@@ -494,10 +498,14 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     let best_value = plan.value_at(best);
     let ceiling = plan.value_at(ceiling_index);
 
-    // Revalidate the boundary (issue #185) before final measurement
+    // Revalidate the boundary (issue #185) before final measurement.
+    // Same accounting boundary as probes and measurements: reset after
+    // registration, before argument construction.
     let (contract_id, env, func_spec, ramp_index) =
         load(&args.contract, &args.function, &args.ramp, args.auth_mode)?;
     let func = Symbol::new(&env, &args.function);
+    let mut budget = env.cost_estimate().budget();
+    budget.reset_default();
     let revalidation_args = build_args(&env, &func_spec, ramp_index, &bool_defaults, best_value)?;
     if !invoke_succeeds(&env, &contract_id, &func, revalidation_args) {
         out.note(format!(
@@ -508,19 +516,16 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     }
     drop(env);
 
-    // Measure resources at the best-known-good value, in-process this time
-    // (a known-successful call is safe to make directly). Every repeat builds
-    // a fresh environment, so the spread shows run-to-run variation.
-    let mut cpu_samples = Vec::with_capacity(args.repeat);
-    let mut memory_samples = Vec::with_capacity(args.repeat);
-    for _ in 0..args.repeat {
-        let (instructions, memory_bytes) = measure(&args, best_value, &bool_defaults)?;
-        cpu_samples.push(instructions);
-        memory_samples.push(memory_bytes);
-    }
-    let measured = Measured {
-        instructions: Spread::of(cpu_samples),
-        memory_bytes: Spread::of(memory_samples),
+    // Measure resources at the best-known-good value, each attempt in its
+    // own child process so a host abort cannot take down this run. Every
+    // repeat builds a fresh environment, so the spread shows run-to-run
+    // variation. Cancellation stops before the next sample; incomplete
+    // medians are never reported as a final summary.
+    let measured = match collect_measurements(args.repeat, || {
+        measure(&args, best_value, &bool_defaults)
+    })? {
+        Some(measured) => measured,
+        None => return report_interrupted(&args, Some(best_value)),
     };
     // For a Vec ramp, the ramp value is the number of items generated.
     let generated_items =
@@ -1090,16 +1095,38 @@ fn report_interrupted(args: &LimitsArgs, last_ok: Option<i64>) -> Result<(), Cli
 /// The hidden probe entry point: performs exactly one invocation and
 /// returns acceptance separately from setup errors. The CLI assigns a
 /// dedicated exit code to contract rejection.
+///
+/// Argument construction and invocation share the same accounting boundary
+/// as [`measure`]: the budget is reset after registration and before args
+/// are built, so probes and measurements count the same work.
 pub fn run_probe(args: ProbeArgs) -> Result<bool, CliError> {
     let _quiet = QuietPanics::install();
     let bool_defaults = parse_bool_defaults(&args.bool_defaults)?;
     let (contract_id, env, function, ramp_index) =
         load(&args.contract, &args.function, &args.ramp, args.auth_mode)?;
     validate_bool_defaults(&function, &bool_defaults)?;
+ fix/limits-probe-measurement-608-609-610-611
+    let mut budget = env.cost_estimate().budget();
+    budget.reset_default();
+
     validate_probe_value(&function.inputs[ramp_index].type_, args.value)?;
+ main
     let args_vec = build_args(&env, &function, ramp_index, &bool_defaults, args.value)?;
     let func = Symbol::new(&env, &args.function);
     let accepted = invoke_succeeds(&env, &contract_id, &func, args_vec);
+    if args.measure {
+        if accepted {
+            // Small checked resource response for the isolated parent.
+            println!(
+                "{} {}",
+                budget.cpu_instruction_cost(),
+                budget.memory_bytes_cost()
+            );
+        } else {
+            eprintln!("contract rejected {}={}", args.ramp, args.value);
+        }
+        return Ok(accepted);
+    }
     if !accepted {
         // The parent captures this only when --verbose is enabled. Normal
         // runs keep the historical quiet behavior.
@@ -1108,24 +1135,159 @@ pub fn run_probe(args: ProbeArgs) -> Result<bool, CliError> {
     Ok(accepted)
 }
 
+/// One isolated resource measurement. Each attempt runs in a child process so
+/// a host abort cannot take down the parent; the child prints a small
+/// checked `<instructions> <memory>` response on success.
 fn measure(
     args: &LimitsArgs,
     value: i64,
-    bool_defaults: &BTreeMap<String, bool>,
+    _bool_defaults: &BTreeMap<String, bool>,
 ) -> Result<(u64, u64), CliError> {
-    let (contract_id, env, function, ramp_index) =
-        load(&args.contract, &args.function, &args.ramp, args.auth_mode)?;
-    let func = Symbol::new(&env, &args.function);
-    let mut budget = env.cost_estimate().budget();
-    budget.reset_default();
-    let args_vec = build_args(&env, &function, ramp_index, bool_defaults, value)?;
-    if !invoke_succeeds(&env, &contract_id, &func, args_vec) {
+    let self_exe = probe_executable()?;
+    let contract = std::fs::canonicalize(&args.contract).map_err(|err| {
+        CliError(format!(
+            "failed to resolve {}: {err}",
+            quote(args.contract.display())
+        ))
+    })?;
+    let scratch = ProbeScratch::create()?;
+    run_measure_process(
+        &self_exe,
+        &scratch,
+        &contract,
+        args,
+        value,
+        Duration::from_secs(args.probe_timeout),
+    )
+}
+
+/// Parses the child's `<instructions> <memory>` line.
+fn parse_measure_response(stdout: &str) -> Result<(u64, u64), CliError> {
+    let mut parts = stdout.split_whitespace();
+    let instructions = parts.next().and_then(|s| s.parse::<u64>().ok());
+    let memory_bytes = parts.next().and_then(|s| s.parse::<u64>().ok());
+    match (instructions, memory_bytes, parts.next()) {
+        (Some(instructions), Some(memory_bytes), None) => Ok((instructions, memory_bytes)),
+        _ => Err(CliError(format!(
+            "measurement response was not two resource counts: {}",
+            quote(stdout.trim())
+        ))),
+    }
+}
+
+/// Collects `repeat` samples, stopping before a sample once cancelled.
+/// Returns `None` when cancelled with samples outstanding, so the caller
+/// will not report incomplete medians as a final summary.
+fn collect_measurements<F>(
+    repeat: usize,
+    mut sample: F,
+) -> Result<Option<Measured>, CliError>
+where
+    F: FnMut() -> Result<(u64, u64), CliError>,
+{
+    let mut cpu_samples = Vec::with_capacity(repeat);
+    let mut memory_samples = Vec::with_capacity(repeat);
+    for _ in 0..repeat {
+        if CANCELLED.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let (instructions, memory_bytes) = sample()?;
+        cpu_samples.push(instructions);
+        memory_samples.push(memory_bytes);
+    }
+    Ok(Some(Measured {
+        instructions: Spread::of(cpu_samples),
+        memory_bytes: Spread::of(memory_samples),
+    }))
+}
+
+/// Runs one isolated measurement in a child `__limits-probe --measure`.
+fn run_measure_process(
+    self_exe: &Path,
+    scratch: &ProbeScratch,
+    contract: &Path,
+    args: &LimitsArgs,
+    value: i64,
+    timeout: Duration,
+) -> Result<(u64, u64), CliError> {
+    let mut command = Command::new(self_exe);
+    command
+        .current_dir(scratch.path())
+        .env("TMPDIR", scratch.path())
+        .env("TMP", scratch.path())
+        .env("TEMP", scratch.path())
+        .arg("__limits-probe")
+        .arg("--measure")
+        .arg("--contract")
+        .arg(contract)
+        .arg("--fn")
+        .arg(&args.function)
+        .arg("--ramp")
+        .arg(&args.ramp)
+        .arg("--value")
+        .arg(value.to_string())
+        .arg("--auth-mode")
+        .arg(args.auth_mode.as_str());
+    for default in &args.bool_defaults {
+        command.arg("--bool-default").arg(default);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|error| {
+        CliError(format!(
+            "failed to launch measurement for {}={value}: {error}",
+            quote(&args.ramp)
+        ))
+    })?;
+    let start = Instant::now();
+    let outcome = loop {
+        if CANCELLED.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CliError(
+                "measurement cancelled before a resource response was collected".to_string(),
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CliError(format!(
+                    "measurement {}={value} timed out after {} seconds",
+                    quote(&args.ramp),
+                    args.probe_timeout
+                )));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CliError(format!(
+                    "cannot wait for measurement: {error}"
+                )));
+            }
+        }
+    };
+    if CANCELLED.load(Ordering::Relaxed) {
         return Err(CliError(
-            "internal error: the ramp value chosen as successful failed on re-measurement"
-                .to_string(),
+            "measurement cancelled before a resource response was collected".to_string(),
         ));
     }
-    Ok((budget.cpu_instruction_cost(), budget.memory_bytes_cost()))
+    let classification = classify_probe_exit(outcome);
+    if classification != ProbeExit::Success {
+        return Err(CliError(format!(
+            "measurement {}={value} ended as {}; the parent remains alive",
+            quote(&args.ramp),
+            classification.label()
+        )));
+    }
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        let _ = out.read_to_string(&mut stdout);
+    }
+    let _ = child.wait();
+    parse_measure_response(&stdout)
 }
 
 /// Silences the default panic hook for the duration it's held, restoring
@@ -1459,8 +1621,10 @@ fn ramp_val(env: &Env, type_: &ScSpecTypeDef, ramp_value: i64) -> Result<Val, Cl
         ScSpecTypeDef::Vec(inner) => {
             let element = &inner.element_type;
             // Checked before the loop, so an unsupported element type is
-            // rejected even when the ramp value is 0.
-            ramp_item(env, element)?;
+            // rejected even when the ramp value is 0. Validation must not
+            // generate an element: a zero-length ramp should not consume an
+            // address or otherwise touch host state.
+            ensure_ramp_item_supported(element)?;
             if ramp_value < 0 {
                 return Err(CliError(format!(
                     "a Vec ramp cannot generate {ramp_value} items; use a --start of 0 or more"
@@ -1587,6 +1751,25 @@ fn ramp_int<T: TryFrom<i64>>(value: i64, type_: &ScSpecTypeDef) -> Result<T, Cli
             quote(type_name(type_))
         ))
     })
+}
+
+/// Validates that a `Vec` ramp can generate items of `element` without
+/// building one (so a zero-length ramp changes no host state).
+fn ensure_ramp_item_supported(element: &ScSpecTypeDef) -> Result<(), CliError> {
+    match element {
+        ScSpecTypeDef::Address
+        | ScSpecTypeDef::Bool
+        | ScSpecTypeDef::U32
+        | ScSpecTypeDef::I32
+        | ScSpecTypeDef::U64
+        | ScSpecTypeDef::I64
+        | ScSpecTypeDef::U128
+        | ScSpecTypeDef::I128
+        | ScSpecTypeDef::Symbol
+        | ScSpecTypeDef::String
+        | ScSpecTypeDef::Bytes => Ok(()),
+        other => Err(unsupported_ramp_type(other)),
+    }
 }
 
 /// One item of a ramped `Vec`. Addresses are distinct; every other element
