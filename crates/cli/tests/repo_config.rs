@@ -523,6 +523,49 @@ fn network_free_test_and_cli_checks_are_documented_and_enforced_in_ci() {
 }
 
 #[test]
+fn each_runner_os_selects_exactly_one_offline_check() {
+    let ci = read(".github/workflows/ci.yml");
+    let (_, test_job) = jobs(&ci)
+        .into_iter()
+        .find(|(id, _)| id == "test")
+        .expect("ci.yml must have a `test` job");
+    let steps: Vec<&str> = test_job
+        .split("      - ")
+        .filter(|step| step.contains("--offline"))
+        .collect();
+
+    for os in ["Linux", "macOS", "Windows"] {
+        let selected: Vec<&&str> = steps
+            .iter()
+            .filter(|step| {
+                let condition = step
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("if: runner.os "))
+                    .unwrap_or_else(|| panic!("offline step needs a runner.os condition:\n{step}"));
+                let (operator, value) = condition
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("unexpected condition: {condition}"));
+                match operator {
+                    "==" => value.trim_matches('\'') == os,
+                    "!=" => value.trim_matches('\'') != os,
+                    _ => panic!("unexpected operator: {condition}"),
+                }
+            })
+            .collect();
+        assert_eq!(selected.len(), 1, "{os}: {selected:?}");
+        assert_eq!(selected[0].contains("unshare --net"), os == "Linux", "{os}");
+        assert!(
+            selected[0].contains("cargo test --workspace --offline"),
+            "{os}"
+        );
+        assert!(
+            selected[0].contains("-p soroban-testkit-cli -- --help"),
+            "{os}"
+        );
+    }
+}
+
+#[test]
 fn issue_forms_request_reproducible_scenarios_and_acceptance_criteria() {
     for (form, scenario_label) in [
         ("bug_report.yml", "Steps to reproduce"),
@@ -593,12 +636,45 @@ fn validation_report_records_versions_and_rerun_policy() {
     }
 }
 
+/// Line-shape check of the issue chooser config. Returns the first problem.
+fn check_issue_config(config: &str) -> Result<(), String> {
+    // YAML forbids tabs in indentation, so report them before anything else.
+    if let Some(index) = config.lines().position(|line| {
+        line.chars()
+            .take_while(|c| c.is_whitespace())
+            .any(|c| c == '\t')
+    }) {
+        return Err(format!("line {}: tab in indentation", index + 1));
+    }
+    if !config.lines().any(|l| l == "blank_issues_enabled: false") {
+        return Err("blank issues must be disabled".into());
+    }
+    let urls: Vec<&str> = config
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("url: "))
+        .collect();
+    match urls[..] {
+        [url] if url.ends_with("/issues?q=is%3Aissue+sort%3Aupdated-desc") => Ok(()),
+        _ => Err(format!("expected exactly one search link, found {urls:?}")),
+    }
+}
+
 #[test]
 fn issue_config_prompts_authors_to_search_existing_issues() {
     let config = read(".github/ISSUE_TEMPLATE/config.yml");
+    assert_eq!(check_issue_config(&config), Ok(()));
     assert!(config.contains("contact_links:"));
     assert!(config.contains("Search existing issues before opening a new one"));
-    assert!(config.contains("/issues?q=is%3Aissue+sort%3Aupdated-desc"));
+}
+
+#[test]
+fn issue_config_check_rejects_tab_indentation() {
+    let fixture = "blank_issues_enabled: false\ncontact_links:\n\t- name: Search\n\
+                   \t\turl: https://example.com/issues?q=is%3Aissue+sort%3Aupdated-desc\n";
+    assert_eq!(
+        check_issue_config(fixture),
+        Err("line 3: tab in indentation".into())
+    );
 }
 
 #[test]

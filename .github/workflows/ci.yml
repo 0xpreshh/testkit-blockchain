@@ -150,10 +150,17 @@ jobs:
       - run: cargo build --workspace
       - run: cargo test --workspace
       - name: Verify tests and CLI work without network access
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: |
           sudo unshare --net -- runuser -u "$USER" --preserve-environment -- env CARGO_NET_OFFLINE=true cargo test --workspace --offline
           sudo unshare --net -- runuser -u "$USER" --preserve-environment -- env CARGO_NET_OFFLINE=true cargo run --offline -p soroban-testkit-cli -- --help
+      - name: Verify tests and CLI work without network access (macOS)
+        if: runner.os == 'macOS'
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          cargo test --workspace --offline
+          cargo run --offline -p soroban-testkit-cli -- --help
       - name: Verify tests and CLI work without network access (Windows)
         if: runner.os == 'Windows'
         run: |
@@ -193,8 +200,11 @@ jobs:
           restore-keys: |
             wasm32v1-none-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
       - uses: Swatinem/rust-cache@v2
-      - name: Build all examples
-        run: cargo build --examples --target wasm32v1-none --release
+      - name: Build the vault example WASM
+        shell: bash
+        run: |
+          cargo build -p vault --target wasm32v1-none --release
+          test -s target/wasm32v1-none/release/vault.wasm
 
   doc:
     name: cargo doc

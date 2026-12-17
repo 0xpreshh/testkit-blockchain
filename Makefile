@@ -31,7 +31,7 @@ cli:
 	cargo test -p soroban-testkit-cli
 
 smoke-test-install:
-	./scripts/smoke_test_cli_install.sh
+	bash scripts/smoke_test_cli_install.sh
 
 clean:
 	cargo clean
