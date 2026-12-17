@@ -65,6 +65,7 @@ Options:
           - missing-ttl-bump:          A persistent/temporary storage read with no extend_ttl
           - unchecked-storage-unwrap:  A persistent/temporary storage get unwrapped directly
           - unused-checked-arithmetic: A checked_ arithmetic result discarded as a statement
+          - legacy-event-publish:      A direct `env.events().publish(...)` call, the legacy SDK event API
 
   -v, --verbose
           Print extra diagnostics (commands run, files scanned) to stderr
@@ -79,6 +80,7 @@ Options:
           - missing-ttl-bump:          A persistent/temporary storage read with no extend_ttl
           - unchecked-storage-unwrap:  A persistent/temporary storage get unwrapped directly
           - unused-checked-arithmetic: A checked_ arithmetic result discarded as a statement
+          - legacy-event-publish:      A direct `env.events().publish(...)` call, the legacy SDK event API
 
       --include <GLOB>
           Audit only .rs files matching this glob (repeatable, or
