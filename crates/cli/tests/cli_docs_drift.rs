@@ -3,7 +3,48 @@
 
 #[cfg(test)]
 mod cli_docs_tests {
-    use std::process::Command;
+    use std::ffi::OsString;
+    use std::process::{Command, Output};
+
+    /// Runs the already-built `soroban-testkit` binary directly. Cargo is not
+    /// on the child's PATH, so a test can never rebuild the CLI as a side
+    /// effect, and a build failure cannot be mistaken for missing help.
+    fn run_cli(args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_soroban-testkit"))
+            .args(args)
+            .env("PATH", path_without_cargo())
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("failed to spawn the soroban-testkit binary")
+    }
+
+    /// The current PATH minus every directory that holds a `cargo` binary
+    /// (or is a `.cargo` directory such as `~/.cargo/bin`).
+    fn path_without_cargo() -> OsString {
+        let entries: Vec<_> = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        let kept = entries.into_iter().filter(|dir| {
+            !dir.join("cargo").is_file()
+                && !dir.join("cargo.exe").is_file()
+                && !dir.components().any(|c| c.as_os_str() == ".cargo")
+        });
+        std::env::join_paths(kept).expect("PATH entries cannot contain the path separator")
+    }
+
+    /// Stdout of a run that must succeed; anything else panics with stderr.
+    fn stdout_of_successful_run(args: &[&str]) -> String {
+        let output = run_cli(args);
+        if !output.status.success() {
+            panic!(
+                "`soroban-testkit {}` exited with {}:\n{}",
+                args.join(" "),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
 
     fn get_help_output(subcommand: &str) -> String {
         get_help_output_with(subcommand, "--help")
@@ -17,13 +58,7 @@ mod cli_docs_tests {
     }
 
     fn get_help_output_with(subcommand: &str, flag: &str) -> String {
-        let output = Command::new("cargo")
-            .args(["run", "--bin", "soroban-testkit", "--", subcommand, flag])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("Failed to run command");
-
-        String::from_utf8_lossy(&output.stdout).to_string()
+        stdout_of_successful_run(&[subcommand, flag])
     }
 
     #[test]
@@ -65,13 +100,7 @@ mod cli_docs_tests {
 
     #[test]
     fn main_help_lists_subcommands_when_help_is_requested() {
-        let output = Command::new("cargo")
-            .args(["run", "--bin", "soroban-testkit", "--", "--help"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("Failed to run command");
-
-        let help = String::from_utf8_lossy(&output.stdout);
+        let help = stdout_of_successful_run(&["--help"]);
 
         // Assert audit subcommand is listed
         assert!(
@@ -85,46 +114,35 @@ mod cli_docs_tests {
 
     #[test]
     fn version_flag_prints_version_when_requested() {
-        let output = Command::new("cargo")
-            .args(["run", "--bin", "soroban-testkit", "--", "--version"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("Failed to run command");
-
-        let version_output = String::from_utf8_lossy(&output.stdout);
-
-        // Should show version information
-        assert!(
-            version_output.contains("soroban-testkit") || !version_output.is_empty(),
-            "--version should display version info"
-        );
+        let output = run_cli(&["--version"]);
         assert!(
             output.status.success(),
-            "--version should exit successfully"
+            "--version should exit successfully; stderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stdout = String::from_utf8(output.stdout).expect("--version output is UTF-8");
+        // Exactly one line: the trailing newline is the only one allowed.
+        let text = stdout.strip_suffix('\n').unwrap_or(stdout.as_str());
+        let expected = format!("soroban-testkit {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            text, expected,
+            "--version should print exactly one line naming the package version"
         );
     }
 
     #[test]
     fn help_flag_matches_commands_when_invoked_on_each_subcommand() {
         // Test that -h and --help produce similar output
-        let short_output = Command::new("cargo")
-            .args(["run", "--bin", "soroban-testkit", "--", "-h"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("Failed to run -h");
-
-        let long_output = Command::new("cargo")
-            .args(["run", "--bin", "soroban-testkit", "--", "--help"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .expect("Failed to run --help");
-
-        let short_help = String::from_utf8_lossy(&short_output.stdout);
-        let long_help = String::from_utf8_lossy(&long_output.stdout);
+        let short_output = run_cli(&["-h"]);
+        let long_output = run_cli(&["--help"]);
 
         // Both should succeed
         assert!(short_output.status.success(), "-h should succeed");
         assert!(long_output.status.success(), "--help should succeed");
+
+        let short_help = String::from_utf8_lossy(&short_output.stdout);
+        let long_help = String::from_utf8_lossy(&long_output.stdout);
 
         // Both should contain core information
         assert!(
@@ -196,6 +214,18 @@ mod cli_docs_tests {
                     line
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cargo_is_not_on_the_child_path() {
+        let path = path_without_cargo();
+        for dir in std::env::split_paths(&path) {
+            assert!(
+                !dir.join("cargo").is_file(),
+                "{} still holds cargo",
+                dir.display()
+            );
         }
     }
 }

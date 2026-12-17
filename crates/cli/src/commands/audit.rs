@@ -98,6 +98,8 @@ pub enum Rule {
     UncheckedStorageUnwrap,
     /// A checked_ arithmetic result discarded as a statement
     UnusedCheckedArithmetic,
+    /// A direct `env.events().publish(...)` call, the legacy SDK event API
+    LegacyEventPublish,
 }
 
 impl Rule {
@@ -109,6 +111,10 @@ impl Rule {
         Rule::UnusedCheckedArithmetic,
     ];
 
+    /// Rules outside [`Rule::ALL`]: they run only when named with --rule,
+    /// so the default run is the same as before they existed.
+    const OPT_IN: [Rule; 1] = [Rule::LegacyEventPublish];
+
     /// The rule ID used in findings and accepted by --rule/--exclude-rule.
     pub fn id(self) -> &'static str {
         match self {
@@ -117,6 +123,7 @@ impl Rule {
             Rule::MissingTtlBump => "missing-ttl-bump",
             Rule::UncheckedStorageUnwrap => "unchecked-storage-unwrap",
             Rule::UnusedCheckedArithmetic => "unused-checked-arithmetic",
+            Rule::LegacyEventPublish => "legacy-event-publish",
         }
     }
 }
@@ -138,7 +145,14 @@ fn selected_rules(include: &[Rule], exclude: &[Rule]) -> Result<Vec<Rule>, Strin
     }
     let rules: Vec<Rule> = Rule::ALL
         .into_iter()
-        .filter(|rule| include.is_empty() || include.contains(rule))
+        .chain(Rule::OPT_IN)
+        .filter(|rule| {
+            if include.is_empty() {
+                !Rule::OPT_IN.contains(rule)
+            } else {
+                include.contains(rule)
+            }
+        })
         .filter(|rule| !exclude.contains(rule))
         .collect();
     if rules.is_empty() {
@@ -364,7 +378,10 @@ struct Finding {
 pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
     let rules =
         selected_rules(&args.rules, &args.exclude_rules).unwrap_or_else(|msg| usage_error(msg));
-    let all_rules = rules.len() == Rule::ALL.len();
+    // Opt-in rules are outside Rule::ALL, so naming one makes the length
+    // differ and the run is reported as filtered; the default run is not.
+    let all_rules =
+        rules.len() == Rule::ALL.len() && Rule::ALL.iter().all(|rule| rules.contains(rule));
     let filter =
         PathFilter::new(&args.include, &args.exclude).unwrap_or_else(|msg| usage_error(msg));
     let mut findings = Vec::new();
@@ -898,6 +915,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         self.audit_i128_arithmetic(&node.sig, &node.block);
         self.audit_storage_unwraps(&node.block);
         self.audit_unused_checked_arithmetic(&node.sig, &node.block);
+        self.audit_legacy_event_publish(&node.block);
         // Continues into nested items, which are audited as their own functions
         visit::visit_item_fn(self, node);
     }
@@ -928,6 +946,7 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         self.audit_i128_arithmetic(&node.sig, &node.block);
         self.audit_storage_unwraps(&node.block);
         self.audit_unused_checked_arithmetic(&node.sig, &node.block);
+        self.audit_legacy_event_publish(&node.block);
         visit::visit_impl_item_fn(self, node);
     }
 }
@@ -1848,6 +1867,60 @@ impl<'ast> Visit<'ast> for UnusedCheckedVisitor<'_> {
             }
         }
         visit::visit_stmt(self, node);
+    }
+}
+
+// ---- legacy event publication (opt-in) --------------------------------
+
+impl FunctionVisitor<'_> {
+    /// Opt-in rule (`legacy-event-publish`): a direct `env.events().publish(...)`
+    /// call, the legacy SDK event API. Only that chain is matched, so typed
+    /// events published as `Event::....publish(&env)` and other `publish`
+    /// methods stay clean. Runs only when named with --rule.
+    fn audit_legacy_event_publish(&mut self, body: &syn::Block) {
+        if !self.runs(Rule::LegacyEventPublish) {
+            return;
+        }
+        let mut visitor = LegacyEventPublishVisitor {
+            path: self.path.clone(),
+            findings: self.findings,
+        };
+        visitor.visit_block(body);
+    }
+}
+
+/// Visitor for the opt-in legacy event rule. Nested items are skipped, since
+/// each function is audited against its own body.
+struct LegacyEventPublishVisitor<'a> {
+    path: String,
+    findings: &'a mut Vec<Finding>,
+}
+
+impl<'ast> Visit<'ast> for LegacyEventPublishVisitor<'_> {
+    fn visit_item(&mut self, _node: &'ast Item) {}
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == "publish" {
+            if let Expr::MethodCall(events) = &*node.receiver {
+                let on_env = matches!(
+                    &*events.receiver,
+                    Expr::Path(path) if path.path.get_ident().is_some_and(|ident| ident.to_string() == "env")
+                );
+                if events.method == "events" && on_env {
+                    self.findings.push(Finding {
+                        file: self.path.clone(),
+                        line: node.method.span().start().line,
+                        column: None,
+                        rule: Rule::LegacyEventPublish.id(),
+                        severity: "warning",
+                        message: "publishes through the legacy env.events().publish(...) API; \
+                                  prefer a typed event and its publish(&env) method"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+        visit::visit_expr_method_call(self, node);
     }
 }
 
@@ -3172,5 +3245,154 @@ impl Contract {
 }
 "#;
         assert_eq!(auth_findings(src), Vec::<usize>::new());
+    }
+
+    // ---- legacy-event-publish: opt-in, env.events().publish only ---------
+
+    const LEGACY_EVENT_FIXTURE: &str =
+        include_str!("../../tests/fixtures/audit/legacy_event_publish.rs");
+
+    #[test]
+    fn legacy_event_publish_runs_only_when_named() {
+        assert!(!selected_rules(&[], &[])
+            .unwrap()
+            .contains(&Rule::LegacyEventPublish));
+        assert_eq!(
+            selected_rules(&[Rule::LegacyEventPublish], &[]).unwrap(),
+            vec![Rule::LegacyEventPublish]
+        );
+    }
+
+    #[test]
+    fn legacy_event_publish_flags_the_direct_env_events_publish_call() {
+        assert_eq!(
+            rules_of(LEGACY_EVENT_FIXTURE, &[Rule::LegacyEventPublish]),
+            vec![("legacy-event-publish", 9)]
+        );
+    }
+
+    #[test]
+    fn legacy_event_publish_is_not_part_of_the_default_run() {
+        let found = rules_of(LEGACY_EVENT_FIXTURE, &Rule::ALL);
+        assert!(
+            found.iter().all(|(rule, _)| *rule != "legacy-event-publish"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn typed_event_publish_and_unrelated_publishers_are_not_legacy_findings() {
+        let src = "fn f(env: Env, bus: Bus, other: Other) {\n    Transfer::new(1).publish(&env);\n    bus.publish(1);\n    other.events().publish(2);\n}\n";
+        assert!(rules_of(src, &[Rule::LegacyEventPublish]).is_empty());
+    }
+
+    // ---- #644: render_json output parsed back with serde_json -------------
+
+    fn parse_json(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap_or_else(|err| panic!("invalid JSON ({err}): {json}"))
+    }
+
+    #[test]
+    fn json_findings_round_trip_quotes_control_characters_and_non_ascii_paths() {
+        let file = "src/\"quoted\"\\dir/naïve 文件\u{1}.rs";
+        let message = "says \"hi\"\tand\nsplits, bell \u{7}, accent é, emoji 🦀";
+        let findings = vec![Finding {
+            file: file.to_string(),
+            line: 3,
+            column: Some(7),
+            rule: "missing-ttl-bump",
+            severity: "warning",
+            message: message.to_string(),
+        }];
+        let value = parse_json(&render_json(&findings, &[], &Rule::ALL));
+        let finding = &value["findings"][0];
+        assert_eq!(finding["file"].as_str(), Some(file));
+        assert_eq!(finding["message"].as_str(), Some(message));
+        assert_eq!(finding["rule"].as_str(), Some("missing-ttl-bump"));
+        assert_eq!(finding["severity"].as_str(), Some("warning"));
+    }
+
+    #[test]
+    fn json_skipped_records_round_trip_quotes_and_non_ascii_paths() {
+        let file = "crates/\"odd\" ü/lib.rs";
+        let message = "expected `,`\n\tfound `}` \\ end";
+        let skipped = vec![Skipped {
+            file: file.to_string(),
+            line: 4,
+            column: 9,
+            message: message.to_string(),
+        }];
+        let value = parse_json(&render_json(&[], &skipped, &Rule::ALL));
+        let record = &value["skipped"][0];
+        assert_eq!(record["file"].as_str(), Some(file));
+        assert_eq!(record["message"].as_str(), Some(message));
+        assert_eq!(record["line"].as_u64(), Some(4));
+        assert_eq!(record["column"].as_u64(), Some(9));
+    }
+
+    #[test]
+    fn json_array_lengths_match_the_reported_counts() {
+        let finding = |line| Finding {
+            file: "lib.rs".to_string(),
+            line,
+            column: None,
+            rule: "missing-require-auth",
+            severity: "warning",
+            message: "m".to_string(),
+        };
+        let findings = vec![finding(1), finding(2)];
+        let skipped = vec![Skipped {
+            file: "bad.rs".to_string(),
+            line: 1,
+            column: 1,
+            message: "m".to_string(),
+        }];
+        let value = parse_json(&render_json(
+            &findings,
+            &skipped,
+            &[Rule::MissingTtlBump, Rule::MissingRequireAuth],
+        ));
+        assert_eq!(value["findings"].as_array().map(Vec::len), Some(2));
+        assert_eq!(value["skipped"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["rules"].as_array().map(Vec::len), Some(2));
+        assert_eq!(value["finding_count"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn json_numeric_fields_are_numbers_and_null_column_is_null() {
+        let findings = vec![
+            Finding {
+                file: "a.rs".to_string(),
+                line: 12,
+                column: Some(30),
+                rule: "unchecked-i128-arithmetic",
+                severity: "warning",
+                message: "m".to_string(),
+            },
+            Finding {
+                file: "b.rs".to_string(),
+                line: 5,
+                column: None,
+                rule: "missing-ttl-bump",
+                severity: "warning",
+                message: "m".to_string(),
+            },
+        ];
+        let value = parse_json(&render_json(&findings, &[], &Rule::ALL));
+        assert_eq!(value["schema_version"].as_u64(), Some(1));
+        assert_eq!(value["findings"][0]["line"].as_u64(), Some(12));
+        assert_eq!(value["findings"][0]["column"].as_u64(), Some(30));
+        assert!(value["findings"][1]["column"].is_null());
+        assert!(value["findings"][1]["line"].is_u64());
+    }
+
+    #[test]
+    fn json_empty_collections_are_empty_arrays() {
+        let value = parse_json(&render_json(&[], &[], &[]));
+        assert_eq!(value["findings"].as_array().map(Vec::len), Some(0));
+        assert_eq!(value["skipped"].as_array().map(Vec::len), Some(0));
+        assert_eq!(value["rules"].as_array().map(Vec::len), Some(0));
+        assert_eq!(value["finding_count"].as_u64(), Some(0));
+        assert_eq!(value["disclaimer"].as_str(), Some(DISCLAIMER));
     }
 }
