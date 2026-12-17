@@ -457,6 +457,49 @@ fn network_free_test_and_cli_checks_are_documented_and_enforced_in_ci() {
 }
 
 #[test]
+fn each_runner_os_selects_exactly_one_offline_check() {
+    let ci = read(".github/workflows/ci.yml");
+    let (_, test_job) = jobs(&ci)
+        .into_iter()
+        .find(|(id, _)| id == "test")
+        .expect("ci.yml must have a `test` job");
+    let steps: Vec<&str> = test_job
+        .split("      - ")
+        .filter(|step| step.contains("--offline"))
+        .collect();
+
+    for os in ["Linux", "macOS", "Windows"] {
+        let selected: Vec<&&str> = steps
+            .iter()
+            .filter(|step| {
+                let condition = step
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("if: runner.os "))
+                    .unwrap_or_else(|| panic!("offline step needs a runner.os condition:\n{step}"));
+                let (operator, value) = condition
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("unexpected condition: {condition}"));
+                match operator {
+                    "==" => value.trim_matches('\'') == os,
+                    "!=" => value.trim_matches('\'') != os,
+                    _ => panic!("unexpected operator: {condition}"),
+                }
+            })
+            .collect();
+        assert_eq!(selected.len(), 1, "{os}: {selected:?}");
+        assert_eq!(selected[0].contains("unshare --net"), os == "Linux", "{os}");
+        assert!(
+            selected[0].contains("cargo test --workspace --offline"),
+            "{os}"
+        );
+        assert!(
+            selected[0].contains("-p soroban-testkit-cli -- --help"),
+            "{os}"
+        );
+    }
+}
+
+#[test]
 fn issue_forms_request_reproducible_scenarios_and_acceptance_criteria() {
     for (form, scenario_label) in [
         ("bug_report.yml", "Steps to reproduce"),
