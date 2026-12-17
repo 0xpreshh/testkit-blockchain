@@ -264,14 +264,35 @@ fn match_segments(glob: &[String], path: &[&str]) -> bool {
     }
 }
 
-/// `*` and `?` within a single segment. Bytes are compared, so `?` matches
-/// one byte; globs are expected to be ASCII.
+/// `*` and `?` within a single segment. `?` matches one Unicode scalar
+/// (its whole UTF-8 sequence), and `*` only stops at character boundaries,
+/// so a multibyte filename is never split. Other glob bytes are compared
+/// literally; globs are expected to be ASCII.
 fn match_segment(glob: &[u8], name: &[u8]) -> bool {
     match glob.split_first() {
         None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|skip| match_segment(rest, &name[skip..])),
-        Some((b'?', rest)) => !name.is_empty() && match_segment(rest, &name[1..]),
+        Some((b'*', rest)) => (0..=name.len())
+            .filter(|&skip| name.get(skip).is_none_or(|&b| b & 0xC0 != 0x80))
+            .any(|skip| match_segment(rest, &name[skip..])),
+        Some((b'?', rest)) => match name.first() {
+            None => false,
+            Some(&first) => {
+                let len = utf8_char_len(first).min(name.len());
+                match_segment(rest, &name[len..])
+            }
+        },
         Some((c, rest)) => name.first() == Some(c) && match_segment(rest, &name[1..]),
+    }
+}
+
+/// Byte length of the UTF-8 sequence that starts with `first`. Continuation
+/// or invalid leading bytes count as one byte.
+fn utf8_char_len(first: u8) -> usize {
+    match first {
+        0xF0..=0xF7 => 4,
+        0xE0..=0xEF => 3,
+        0xC0..=0xDF => 2,
+        _ => 1,
     }
 }
 
@@ -559,6 +580,9 @@ fn collect_sources(root: &Path, filter: &PathFilter) -> Result<Collection, CliEr
         }
         collection.files.push((entry.path().to_path_buf(), display));
     }
+    // Directory enumeration order varies by filesystem, so visit files in a
+    // stable order by their normalized relative path (#630).
+    collection.files.sort_by(|a, b| a.1.cmp(&b.1));
     collection.skipped.append(&mut pruned);
     Ok(collection)
 }
@@ -3384,6 +3408,16 @@ impl Contract {
         assert_eq!(value["findings"][0]["column"].as_u64(), Some(30));
         assert!(value["findings"][1]["column"].is_null());
         assert!(value["findings"][1]["line"].is_u64());
+    }
+
+    #[test]
+    fn question_mark_matches_one_unicode_scalar() {
+        assert!(match_segment(b"?.rs", "é.rs".as_bytes()));
+        assert!(match_segment(b"?.rs", "😀.rs".as_bytes()));
+        assert!(!match_segment(b"??.rs", "é.rs".as_bytes()));
+        assert!(match_segment(b"??.rs", "éé.rs".as_bytes()));
+        assert!(match_segment(b"*?.rs", "é.rs".as_bytes()));
+        assert!(!match_segment(b"?.rs", ".rs".as_bytes()));
     }
 
     #[test]
