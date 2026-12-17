@@ -58,11 +58,17 @@ jobs:
         shell: bash -e {0}
         run: |
           status=0
-          if cargo tree -p soroban-testkit -e normal --prefix none | grep -q '^soroban-testkit-cli v'; then
+          if ! tree="$(cargo tree -p soroban-testkit -e normal --prefix none)"; then
+            echo "::error::cargo tree failed for soroban-testkit"
+            status=1
+          elif printf '%s\n' "$tree" | grep -q '^soroban-testkit-cli v'; then
             echo "::error::soroban-testkit must not depend on soroban-testkit-cli"
             status=1
           fi
-          if cargo tree -p soroban-testkit-cli -e normal --prefix none | grep -q '^soroban-testkit v'; then
+          if ! tree="$(cargo tree -p soroban-testkit-cli -e normal --prefix none)"; then
+            echo "::error::cargo tree failed for soroban-testkit-cli"
+            status=1
+          elif printf '%s\n' "$tree" | grep -q '^soroban-testkit v'; then
             echo "::error::soroban-testkit-cli must not depend on soroban-testkit"
             status=1
           fi
@@ -76,7 +82,10 @@ jobs:
           # its normal dependency graph — only dev-dependencies and the
           # explicit `testutils` feature may enable it.
           status=0
-          if cargo tree -p vault -e normal -e features --prefix none | grep -q 'soroban-sdk feature "testutils"'; then
+          if ! tree="$(cargo tree -p vault -e normal -e features --prefix none)"; then
+            echo "::error::cargo tree failed for vault"
+            status=1
+          elif printf '%s\n' "$tree" | grep -q 'soroban-sdk feature "testutils"'; then
             echo "::error::soroban-sdk/testutils leaked into vault's normal dependency graph"
             cargo tree -p vault -e normal -e features
             status=1

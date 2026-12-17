@@ -487,6 +487,7 @@ fn every_issue_form_option_maps_to_a_documented_label() {
         all_options.extend(options);
     }
 
+    let label_sync = read(".github/workflows/label-sync.yml");
     for (key, label) in &map {
         assert!(
             all_options.contains(key),
@@ -497,7 +498,27 @@ fn every_issue_form_option_maps_to_a_documented_label() {
                 spec.contains(&format!("| `{label}` |")),
                 "label `{label}` is not in the BUILD_SPEC.md §13 taxonomy"
             );
+            assert!(
+                label_sync.contains(&format!("name: '{label}'")),
+                "label `{label}` is not provisioned by label-sync.yml"
+            );
         }
+    }
+}
+
+#[test]
+fn ledger_and_tokens_module_choices_map_to_their_own_labels() {
+    let map = triage_label_map(&read(".github/workflows/issue-triage.yml"));
+
+    for (option, expected) in [
+        ("ledger (crates/testkit/src/ledger/)", "module/ledger"),
+        ("tokens (crates/testkit/src/tokens/)", "module/tokens"),
+    ] {
+        let actual = map
+            .iter()
+            .find(|(key, _)| key == option)
+            .and_then(|(_, label)| label.as_deref());
+        assert_eq!(actual, Some(expected), "wrong label mapping for `{option}`");
     }
 }
 
@@ -698,8 +719,10 @@ fn label_sync_reconciles_every_documented_module_and_size_label() {
 
     for label in [
         "module/core",
+        "module/ledger",
         "module/money",
         "module/events",
+        "module/tokens",
         "module/auth",
         "module/ttl",
         "module/cli",
@@ -1428,4 +1451,129 @@ fn wasm_target_caches_are_keyed_on_the_exact_rustc_version() {
         checked >= 5,
         "expected the wasm target caches in ci.yml, found {checked}"
     );
+}
+
+fn step_run_script(yml: &str, name: &str) -> String {
+    let body = step_body(yml, name);
+    let start = body
+        .iter()
+        .position(|line| *line == "        run: |")
+        .unwrap_or_else(|| panic!("step `{name}` has no run script"));
+    body[start + 1..]
+        .iter()
+        .map(|line| line.strip_prefix("          ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(unix)]
+fn run_tree_policy_step(step: &str, mode: &str, fail_package: &str) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    let ci = read(".github/workflows/ci.yml");
+    let script = step_run_script(&ci, step);
+    let dir = std::env::temp_dir().join(format!(
+        "repo-config-tree-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create stub dir");
+    let cargo = dir.join("cargo");
+    fs::write(
+        &cargo,
+        r#"#!/usr/bin/env bash
+package=""
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = "-p" ]; then
+    package="$arg"
+  fi
+  previous="$arg"
+done
+if [ "$STUB_MODE" = "fail" ] && [ "$package" = "$STUB_FAIL_PACKAGE" ]; then
+  echo "stubbed cargo tree failure for $package" >&2
+  exit 101
+fi
+if [ "$STUB_MODE" = "forbidden" ]; then
+  printf '%s\n' 'soroban-testkit v1.0.0' 'soroban-testkit-cli v1.0.0' 'soroban-sdk feature "testutils"'
+else
+  echo "$package v0.1.0"
+fi
+"#,
+    )
+    .expect("write stub cargo");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod stub cargo");
+    let script_path = dir.join("step.sh");
+    fs::write(&script_path, script).expect("write ci step script");
+
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new("bash")
+        .arg("-e")
+        .arg(&script_path)
+        .env("PATH", path)
+        .env("STUB_MODE", mode)
+        .env("STUB_FAIL_PACKAGE", fail_package)
+        .output()
+        .expect("run ci tree policy step");
+    let _ = fs::remove_dir_all(&dir);
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn dependency_boundary_checks_fail_when_cargo_tree_fails() {
+    let library_step = "Library and CLI stay decoupled (see ARCHITECTURE.md)";
+    let vault_step = "testutils stays out of the example's normal dependency graph";
+
+    for (step, package) in [
+        (library_step, "soroban-testkit"),
+        (library_step, "soroban-testkit-cli"),
+        (vault_step, "vault"),
+    ] {
+        let output = run_tree_policy_step(step, "fail", package);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "step `{step}` passed despite `cargo tree` failing for {package}:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains(package) || stderr.contains(package),
+            "failure for {package} must name the package:\n{stdout}\n{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dependency_boundary_checks_pass_clean_graphs_and_fail_forbidden_edges() {
+    let library_step = "Library and CLI stay decoupled (see ARCHITECTURE.md)";
+    let vault_step = "testutils stays out of the example's normal dependency graph";
+
+    for step in [library_step, vault_step] {
+        let clean = run_tree_policy_step(step, "clean", "");
+        let stdout = String::from_utf8_lossy(&clean.stdout);
+        let stderr = String::from_utf8_lossy(&clean.stderr);
+        assert!(
+            clean.status.success(),
+            "step `{step}` failed on a clean dependency graph:\n{stdout}\n{stderr}"
+        );
+
+        let forbidden = run_tree_policy_step(step, "forbidden", "");
+        let stdout = String::from_utf8_lossy(&forbidden.stdout);
+        let stderr = String::from_utf8_lossy(&forbidden.stderr);
+        assert!(
+            !forbidden.status.success(),
+            "step `{step}` passed despite a forbidden dependency edge:\n{stdout}\n{stderr}"
+        );
+    }
 }

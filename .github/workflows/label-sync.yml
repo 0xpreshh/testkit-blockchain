@@ -18,8 +18,10 @@ jobs:
           script: |
             const LABELS = [
               { name: 'module/core', color: '1D76DB', description: 'Changes to core test environment or errors' },
+              { name: 'module/ledger', color: '1D76DB', description: 'Changes to ledger time or clock control' },
               { name: 'module/money', color: '1D76DB', description: 'Changes to money generators or conservation' },
               { name: 'module/events', color: '1D76DB', description: 'Changes to event capture or assertions' },
+              { name: 'module/tokens', color: '1D76DB', description: 'Changes to token test doubles or SAC helpers' },
               { name: 'module/auth', color: '1D76DB', description: 'Changes to authorization matrices' },
               { name: 'module/ttl', color: '1D76DB', description: 'Changes to TTL and expiry support' },
               { name: 'module/cli', color: '1D76DB', description: 'Changes to the CLI' },
