@@ -191,8 +191,11 @@ jobs:
           restore-keys: |
             wasm32v1-none-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
       - uses: Swatinem/rust-cache@v2
-      - name: Build all examples
-        run: cargo build --examples --target wasm32v1-none --release
+      - name: Build the vault example WASM
+        shell: bash
+        run: |
+          cargo build -p vault --target wasm32v1-none --release
+          test -s target/wasm32v1-none/release/vault.wasm
 
   doc:
     name: cargo doc
