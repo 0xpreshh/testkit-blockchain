@@ -1,6 +1,6 @@
 Static checks over a contract crate (not a security product)
 
-Parses every .rs file under PATH and reports three patterns:
+Parses every .rs file under PATH and reports these patterns:
   - a contract entry point (a `pub fn` of a `#[contractimpl]` impl, or
     any fn of a `#[contractimpl]` trait impl) taking an Address
     parameter that never calls require_auth
@@ -8,6 +8,10 @@ Parses every .rs file under PATH and reports three patterns:
     checked_/saturating_/wrapping_ call
   - a persistent()/temporary() storage read with no extend_ttl in the
     same function
+  - a persistent()/temporary() `get` whose result is unwrapped
+    directly, which panics when the entry is missing
+  - a checked_ arithmetic call (add, sub, mul, div, rem, pow) on an
+    integer binding, used as a statement so its result is discarded
 
 Each function is checked against its own body; functions nested in it
 are checked separately, so each finding is reported once. Use --rule
@@ -59,6 +63,8 @@ Options:
           - missing-require-auth:      An entry point's Address parameter that is never checked with require_auth
           - unchecked-i128-arithmetic: Raw `+ - * /` on an i128 value
           - missing-ttl-bump:          A persistent/temporary storage read with no extend_ttl
+          - unchecked-storage-unwrap:  A persistent/temporary storage get unwrapped directly
+          - unused-checked-arithmetic: A checked_ arithmetic result discarded as a statement
 
   -v, --verbose
           Print extra diagnostics (commands run, files scanned) to stderr
@@ -71,6 +77,8 @@ Options:
           - missing-require-auth:      An entry point's Address parameter that is never checked with require_auth
           - unchecked-i128-arithmetic: Raw `+ - * /` on an i128 value
           - missing-ttl-bump:          A persistent/temporary storage read with no extend_ttl
+          - unchecked-storage-unwrap:  A persistent/temporary storage get unwrapped directly
+          - unused-checked-arithmetic: A checked_ arithmetic result discarded as a statement
 
       --include <GLOB>
           Audit only .rs files matching this glob (repeatable, or

@@ -152,7 +152,7 @@ fn pay(
 
     assert!(output.status.success(), "stdout: {stdout}");
     assert!(
-        stdout.contains("<stdin>:6: [warning] unchecked-i128-arithmetic"),
+        stdout.contains("<stdin>:6:9: [warning] unchecked-i128-arithmetic"),
         "the operator is on line 6: {stdout}"
     );
 }
@@ -659,10 +659,15 @@ fn audit_reports_each_nested_function_and_expression_exactly_once() {
             "unchecked-i128-arithmetic".to_string(),
         ),
         (line("y - 1i128,"), "unchecked-i128-arithmetic".to_string()),
+        // `helper`'s storage get is unwrapped directly (#641)
+        (
+            line("get(&KEY).unwrap()"),
+            "unchecked-storage-unwrap".to_string(),
+        ),
     ];
     expected.sort();
     assert_eq!(actual, expected, "{stdout}");
-    assert!(stdout.contains("\"finding_count\":6,"), "{stdout}");
+    assert!(stdout.contains("\"finding_count\":7,"), "{stdout}");
 }
 
 #[test]
@@ -725,7 +730,9 @@ fn audit_exclude_rule_skips_only_the_named_rules() {
     assert!(stdout.contains("missing-ttl-bump"), "{stdout}");
     assert!(!stdout.contains("unchecked-i128-arithmetic"), "{stdout}");
     assert!(
-        stdout.contains("audit: running only missing-require-auth, missing-ttl-bump"),
+        stdout.contains(
+            "audit: running only missing-require-auth, missing-ttl-bump, unchecked-storage-unwrap, unused-checked-arithmetic"
+        ),
         "{stdout}"
     );
 }
@@ -739,7 +746,7 @@ fn audit_rule_selection_combines_with_strict() {
         fixtures::AUDIT_NESTED_FUNCTIONS,
         "--strict",
         "--exclude-rule",
-        "missing-require-auth,unchecked-i128-arithmetic,missing-ttl-bump",
+        "missing-require-auth,unchecked-i128-arithmetic,missing-ttl-bump,unchecked-storage-unwrap,unused-checked-arithmetic",
     ]);
     assert_eq!(
         nothing.status.code(),

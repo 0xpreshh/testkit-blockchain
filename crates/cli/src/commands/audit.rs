@@ -3,11 +3,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
-use proc_macro2::Span;
+use proc_macro2::{LineColumn, Span};
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat, Signature, Type,
-    Visibility,
+    Attribute, BinOp, Block, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat,
+    Signature, Type, Visibility,
 };
 use walkdir::{self, WalkDir};
 
@@ -94,13 +94,19 @@ pub enum Rule {
     UncheckedI128Arithmetic,
     /// A persistent/temporary storage read with no extend_ttl
     MissingTtlBump,
+    /// A persistent/temporary storage get unwrapped directly
+    UncheckedStorageUnwrap,
+    /// A checked_ arithmetic result discarded as a statement
+    UnusedCheckedArithmetic,
 }
 
 impl Rule {
-    const ALL: [Rule; 3] = [
+    const ALL: [Rule; 5] = [
         Rule::MissingRequireAuth,
         Rule::UncheckedI128Arithmetic,
         Rule::MissingTtlBump,
+        Rule::UncheckedStorageUnwrap,
+        Rule::UnusedCheckedArithmetic,
     ];
 
     /// The rule ID used in findings and accepted by --rule/--exclude-rule.
@@ -109,6 +115,8 @@ impl Rule {
             Rule::MissingRequireAuth => "missing-require-auth",
             Rule::UncheckedI128Arithmetic => "unchecked-i128-arithmetic",
             Rule::MissingTtlBump => "missing-ttl-bump",
+            Rule::UncheckedStorageUnwrap => "unchecked-storage-unwrap",
+            Rule::UnusedCheckedArithmetic => "unused-checked-arithmetic",
         }
     }
 }
@@ -314,6 +322,8 @@ struct Finding {
     /// See [`finding_path`].
     file: String,
     line: usize,
+    /// One-based column of the operator, for arithmetic findings (#638)
+    column: Option<usize>,
     rule: &'static str,
     severity: &'static str,
     message: String,
@@ -324,32 +334,20 @@ struct Finding {
 /// capable of missing real bugs or flagging non-bugs. The absence of a
 /// finding here is never a security guarantee.
 ///
- fix/audit-136-138-139
-/// 1. Contract entry points taking an `Address` parameter that never call
-///    `require_auth` anywhere in the function body. An entry point is a
-///    `pub fn` in an `impl` block marked `#[contractimpl]`, or any fn of a
-///    `#[contractimpl]` trait impl; free functions and helper `impl`s are
-///    not entry points (see [`EntryPoints`]).
-/// 2. Arithmetic (`+ - * / %`, unary `-`, compound assignment, and raw
-///    arithmetic method calls) on an `i128`-typed binding, done outside a
-///    `checked_`/`saturating_`/`wrapping_` call. The finding points at the
-///    operator's line, so multiline expressions identify the exact
-///    arithmetic source location.
-
 /// 1. Contract entry points taking an `Address` parameter (including references,
 ///    fully qualified paths like `soroban_sdk::Address`, and type or import
-///    aliases) that never call `require_auth` anywhere in the function body or
-///    in delegated helper functions. An entry point is a `pub fn` in an `impl`
-///    block marked `#[contractimpl]`, or any fn of a `#[contractimpl]` trait
-///    impl; free functions and helper `impl`s are not entry points (see
-///    [`EntryPoints`]). Intentional open entry points can suppress this rule
-///    with `#[allow(soroban_testkit::missing_require_auth)]` (or
-///    `#[allow(missing_require_auth)]`).
-/// 2. Arithmetic (`+ - * /`) on an `i128`-typed binding (following references
+///    aliases) that never call `require_auth` on that parameter (or a local
+///    alias of it) in the function body, or in delegated helper functions. An
+///    entry point is a `pub fn` in an `impl` block marked `#[contractimpl]`, or
+///    any fn of a `#[contractimpl]` trait impl; free functions and helper `impl`s
+///    are not entry points (see [`EntryPoints`]). Intentional open entry points
+///    can suppress this rule with `#[allow(soroban_testkit::missing_require_auth)]`
+///    (or `#[allow(missing_require_auth)]`).
+/// 2. Arithmetic (`+ - * / %`, unary `-`, compound assignment, and raw
+///    arithmetic method calls) on an `i128`-typed binding (following references
 ///    and simple aliases), done outside a `checked_`/`saturating_`/`wrapping_`
 ///    call. The finding points at the operator's line, so multiline expressions
 ///    identify the exact arithmetic source location.
- main
 /// 3. A `.persistent()`/`.temporary()` storage read with no
 ///    `.extend_ttl(` call anywhere in the same function.
 ///
@@ -458,8 +456,9 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         out.note(format!("audit: no findings.{skipped_note} {DISCLAIMER}"));
     } else {
         for finding in &findings {
+            let column = finding.column.map(|c| format!(":{c}")).unwrap_or_default();
             println!(
-                "{}:{}: [{}] {}: {}",
+                "{}:{}{column}: [{}] {}: {}",
                 finding.file, finding.line, finding.severity, finding.rule, finding.message
             );
         }
@@ -551,7 +550,7 @@ fn collect_sources(root: &Path, filter: &PathFilter) -> Result<Collection, CliEr
 /// [`AUDIT_JSON_SCHEMA_VERSION`]:
 ///
 /// ```json
-/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
+/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"column":null,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
 /// ```
 ///
 /// `rules` lists the rules that ran (see `--rule`/`--exclude-rule`) and
@@ -562,9 +561,10 @@ fn render_json(findings: &[Finding], skipped: &[Skipped], rules: &[Rule]) -> Str
         .iter()
         .map(|finding| {
             format!(
-                "{{\"file\":{},\"line\":{},\"severity\":{},\"rule\":{},\"message\":{}}}",
+                "{{\"file\":{},\"line\":{},\"column\":{},\"severity\":{},\"rule\":{},\"message\":{}}}",
                 json_string(&finding.file),
                 finding.line,
+                finding.column.map_or("null".to_string(), |column| column.to_string()),
                 json_string(finding.severity),
                 json_string(finding.rule),
                 json_string(&finding.message),
@@ -896,6 +896,8 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         let suppressed = has_auth_suppression(&node.attrs);
         self.audit_function(&node.sig, &node.block, line, false, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
+        self.audit_storage_unwraps(&node.block);
+        self.audit_unused_checked_arithmetic(&node.sig, &node.block);
         // Continues into nested items, which are audited as their own functions
         visit::visit_item_fn(self, node);
     }
@@ -924,6 +926,8 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         let suppressed = self.contract_impl_suppressed || has_auth_suppression(&node.attrs);
         self.audit_function(&node.sig, &node.block, line, entry_point, suppressed);
         self.audit_i128_arithmetic(&node.sig, &node.block);
+        self.audit_storage_unwraps(&node.block);
+        self.audit_unused_checked_arithmetic(&node.sig, &node.block);
         visit::visit_impl_item_fn(self, node);
     }
 }
@@ -945,20 +949,6 @@ impl FunctionVisitor<'_> {
 
         // Rule 1: an entry point's Address parameter that's never checked
         // with require_auth. Helpers are reached through an entry point.
- fix/audit-136-138-139
-        let address_params = address_typed_params(sig);
-        if entry_point && self.runs(Rule::MissingRequireAuth) && !address_params.is_empty() {
-            let mut tracked_addrs = HashSet::new();
-            for arg in &sig.inputs {
-                if let FnArg::Typed(pat_type) = arg {
-                    if type_is_address(&pat_type.ty) {
-                        extract_pat_idents(&pat_type.pat, &mut tracked_addrs);
-                    }
-                }
-            }
-            let mut auth_visitor = RequireAuthVisitor {
-                tracked_addrs,
-
         let address_params = address_typed_params(sig, self.address_aliases);
         if entry_point
             && !suppressed
@@ -968,7 +958,7 @@ impl FunctionVisitor<'_> {
             let mut auth_visitor = RequireAuthVisitor {
                 helpers: self.helpers,
                 visiting: HashSet::new(),
- main
+                tracked_addrs: Some(address_params.iter().cloned().collect()),
                 has_require_auth: false,
             };
             auth_visitor.visit_block(body);
@@ -992,6 +982,7 @@ impl FunctionVisitor<'_> {
         let mut storage_visitor = StorageAccessVisitor {
             storage_type: None,
             has_extend_ttl: false,
+            handles: HashMap::new(),
         };
         storage_visitor.visit_block(body);
 
@@ -1014,6 +1005,7 @@ impl FunctionVisitor<'_> {
         self.findings.push(Finding {
             file: self.path.clone(),
             line,
+            column: None,
             rule,
             severity,
             message,
@@ -1081,19 +1073,25 @@ fn fn_line(sig: &Signature) -> usize {
     sig.fn_token.span.start().line
 }
 
-/// The 1-based line of an arithmetic operator, which is where arithmetic
-/// findings point. Read from the operator's own span (#153), not from a
-/// token stream.
-fn op_line(op: &BinOp) -> usize {
+/// The start of an arithmetic operator, which is where arithmetic findings
+/// point: its 1-based line, and (#638) its column. Read from the operator's
+/// own span (#153), not from a token stream.
+fn op_start(op: &BinOp) -> LineColumn {
     let span = match op {
         BinOp::Add(token) => token.spans[0],
         BinOp::Sub(token) => token.spans[0],
         BinOp::Mul(token) => token.spans[0],
         BinOp::Div(token) => token.spans[0],
-        // `is_arithmetic` admits only the four operators above.
+        BinOp::Rem(token) => token.spans[0],
+        BinOp::AddAssign(token) => token.spans[0],
+        BinOp::SubAssign(token) => token.spans[0],
+        BinOp::MulAssign(token) => token.spans[0],
+        BinOp::DivAssign(token) => token.spans[0],
+        BinOp::RemAssign(token) => token.spans[0],
+        // `is_arithmetic` admits only the operators above.
         _ => Span::call_site(),
     };
-    span.start().line
+    span.start()
 }
 
 /// Rule 2 uses a dedicated AST walk (rather than a text search) because
@@ -1120,32 +1118,14 @@ impl<'ast> Visit<'ast> for I128ArithmeticVisitor<'_> {
     fn visit_local(&mut self, node: &'ast Local) {
         let mut is_i128 = false;
         if let Pat::Type(pat_type) = &node.pat {
- fix/audit-136-138-139
-            if type_is_i128(&pat_type.ty) {
-
             if type_is_i128(&pat_type.ty, self.i128_aliases) {
- main
                 is_i128 = true;
             }
         }
         if !is_i128 {
             if let Some(init) = &node.init {
- fix/audit-136-138-139
                 if self.touches_i128(&init.expr) {
                     is_i128 = true;
-                }
-            }
-        }
-        if is_i128 {
-            if let Pat::Ident(ident) = &node.pat {
-                self.i128_bindings.insert(ident.ident.to_string());
-            } else if let Pat::Type(pat_type) = &node.pat {
-                if let Pat::Ident(ident) = &*pat_type.pat {
-                    self.i128_bindings.insert(ident.ident.to_string());
-
-                if self.is_i128_expr(&init.expr) {
-                    is_i128 = true;
- main
                 }
             }
         }
@@ -1161,7 +1141,7 @@ impl<'ast> Visit<'ast> for I128ArithmeticVisitor<'_> {
         }
         let whole = Expr::Binary(node.clone());
         if self.arithmetic_touches_i128(&whole) {
-            self.push_arithmetic_finding(line_of(node.op));
+            self.push_arithmetic_finding(op_start(&node.op));
         }
         // The arithmetic operators of this expression are covered by the
         // check above; only its non-arithmetic operands may hold separate
@@ -1175,19 +1155,18 @@ impl<'ast> Visit<'ast> for I128ArithmeticVisitor<'_> {
         }
         let whole = Expr::Unary(node.clone());
         if self.arithmetic_touches_i128(&whole) {
-            self.push_arithmetic_finding(line_of(node.op));
+            self.push_arithmetic_finding(unary_op_start(&node.op));
         }
         self.visit_arithmetic_operands(&whole);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let method = node.method.to_string();
-        if !is_unchecked_arithmetic_method(&method) {
+        if !is_unchecked_arithmetic_method(&node.method.to_string()) {
             return visit::visit_expr_method_call(self, node);
         }
         let whole = Expr::MethodCall(node.clone());
         if self.arithmetic_touches_i128(&whole) {
-            self.push_arithmetic_finding(line_of(&node.method));
+            self.push_arithmetic_finding(node.method.span().start());
         }
         self.visit_arithmetic_operands(&whole);
     }
@@ -1200,7 +1179,7 @@ impl<'ast> Visit<'ast> for I128ArithmeticVisitor<'_> {
                     .iter()
                     .any(|arg| self.arithmetic_touches_i128(arg))
             {
-                self.push_arithmetic_finding(line_of(p));
+                self.push_arithmetic_finding(path_start(&p.path));
                 for arg in &node.args {
                     self.visit_arithmetic_operands(arg);
                 }
@@ -1334,12 +1313,27 @@ fn is_int_literal(expr: &Expr) -> bool {
     }
 }
 
+fn unary_op_start(op: &syn::UnOp) -> LineColumn {
+    match op {
+        syn::UnOp::Neg(token) => token.spans[0].start(),
+        // Only unary negation reaches this function.
+        _ => Span::call_site().start(),
+    }
+}
+
+fn path_start(path: &syn::Path) -> LineColumn {
+    path.segments
+        .first()
+        .map_or_else(|| Span::call_site().start(), |seg| seg.ident.span().start())
+}
+
 impl I128ArithmeticVisitor<'_> {
- fix/audit-136-138-139
-    fn push_arithmetic_finding(&mut self, line: usize) {
+    fn push_arithmetic_finding(&mut self, start: LineColumn) {
         self.findings.push(Finding {
             file: self.path.clone(),
-            line,
+            line: start.line,
+            // proc-macro2 columns are 0-based; findings count from 1.
+            column: Some(start.column + 1),
             rule: Rule::UncheckedI128Arithmetic.id(),
             severity: "warning",
             message: format!(
@@ -1348,21 +1342,6 @@ impl I128ArithmeticVisitor<'_> {
                 self.fn_name
             ),
         });
-
-    fn is_i128_expr(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::Path(p) => p
-                .path
-                .get_ident()
-                .is_some_and(|ident| self.i128_bindings.contains(&ident.to_string())),
-            Expr::Lit(lit) => matches!(&lit.lit, syn::Lit::Int(i) if i.suffix() == "i128"),
-            Expr::Reference(r) => self.is_i128_expr(&r.expr),
-            Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => self.is_i128_expr(&u.expr),
-            Expr::Paren(p) => self.is_i128_expr(&p.expr),
-            Expr::Group(g) => self.is_i128_expr(&g.expr),
-            _ => false,
-        }
- main
     }
 
     /// Whether any operand anywhere in this arithmetic expression (looking
@@ -1425,7 +1404,6 @@ impl I128ArithmeticVisitor<'_> {
                 .is_some_and(|ident| self.i128_bindings.contains(&ident.to_string())),
             Expr::Lit(lit) => matches!(&lit.lit, syn::Lit::Int(i) if i.suffix() == "i128"),
             Expr::Reference(r) => self.touches_i128(&r.expr),
- fix/audit-136-138-139
             Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_) | syn::UnOp::Neg(_)) => {
                 self.touches_i128(&u.expr)
             }
@@ -1433,7 +1411,7 @@ impl I128ArithmeticVisitor<'_> {
                 self.touches_i128(&b.left) || self.touches_i128(&b.right)
             }
             Expr::Try(t) => self.touches_i128(&t.expr),
-            Expr::Cast(c) => type_is_i128(&c.ty),
+            Expr::Cast(c) => type_is_i128(&c.ty, self.i128_aliases),
             Expr::MethodCall(mc) => {
                 let method = mc.method.to_string();
                 (is_safe_arithmetic_method(&method)
@@ -1450,50 +1428,12 @@ impl I128ArithmeticVisitor<'_> {
                     false
                 }
             }
-
-            Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => self.touches_i128(&u.expr),
- main
             Expr::Paren(p) => self.touches_i128(&p.expr),
             Expr::Group(g) => self.touches_i128(&g.expr),
             _ => false,
         }
     }
 }
-
- fix/audit-136-138-139
-fn extract_pat_idents(pat: &Pat, bindings: &mut HashSet<String>) {
-    match pat {
-        Pat::Ident(ident) => {
-            bindings.insert(ident.ident.to_string());
-        }
-        Pat::Reference(r) => extract_pat_idents(&r.pat, bindings),
-        Pat::Type(t) => extract_pat_idents(&t.pat, bindings),
-        Pat::Paren(p) => extract_pat_idents(&p.pat, bindings),
-        Pat::Tuple(t) => {
-            for elem in &t.elems {
-                extract_pat_idents(elem, bindings);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn remove_pat_idents(pat: &Pat, bindings: &mut HashSet<String>) {
-    let mut idents = HashSet::new();
-    extract_pat_idents(pat, &mut idents);
-    for id in idents {
-        bindings.remove(&id);
-    }
-}
-
-fn type_is_i128(ty: &Type) -> bool {
-    matches!(ty, Type::Path(p) if p.path.is_ident("i128"))
-}
-
-/// Visitor that checks if require_auth is called on a tracked Address parameter
-/// (or a local alias of one) in the function body.
-struct RequireAuthVisitor {
-    tracked_addrs: HashSet<String>,
 
 fn type_is_i128(ty: &Type, aliases: &HashSet<String>) -> bool {
     match ty {
@@ -1527,12 +1467,28 @@ fn extract_pat_idents(pat: &Pat, bindings: &mut HashSet<String>) {
     }
 }
 
+/// Removes every identifier bound by `pat` from `bindings`, e.g. when a local
+/// shadows a tracked `Address` name with a value that is not one.
+fn remove_pat_idents(pat: &Pat, bindings: &mut HashSet<String>) {
+    let mut idents = HashSet::new();
+    extract_pat_idents(pat, &mut idents);
+    for id in idents {
+        bindings.remove(&id);
+    }
+}
+
 /// Visitor that checks if require_auth is called anywhere in the function body
 /// or in delegated helper functions.
+///
+/// `tracked_addrs` is `Some` when checking an entry point: a direct
+/// `require_auth` (or `require_auth_for_args`) counts only when its receiver is
+/// one of the entry point's `Address` parameters or a local alias of one. It is
+/// `None` for helper bodies, where a direct `require_auth` on any receiver
+/// counts, as it always has.
 struct RequireAuthVisitor<'a> {
     helpers: &'a HashMap<String, Vec<&'a syn::Block>>,
     visiting: HashSet<String>,
- main
+    tracked_addrs: Option<HashSet<String>>,
     has_require_auth: bool,
 }
 
@@ -1541,14 +1497,18 @@ impl<'ast> Visit<'ast> for RequireAuthVisitor<'_> {
     fn visit_item(&mut self, _node: &'ast Item) {}
 
     fn visit_local(&mut self, node: &'ast Local) {
-        if let Some(init) = &node.init {
-            if self.is_tracked_addr(&init.expr) {
-                extract_pat_idents(&node.pat, &mut self.tracked_addrs);
-            } else {
-                remove_pat_idents(&node.pat, &mut self.tracked_addrs);
+        if self.tracked_addrs.is_some() {
+            let binds_tracked = node
+                .init
+                .as_ref()
+                .is_some_and(|init| self.is_tracked_addr(&init.expr));
+            if let Some(tracked) = self.tracked_addrs.as_mut() {
+                if binds_tracked {
+                    extract_pat_idents(&node.pat, tracked);
+                } else {
+                    remove_pat_idents(&node.pat, tracked);
+                }
             }
-        } else {
-            remove_pat_idents(&node.pat, &mut self.tracked_addrs);
         }
         visit::visit_local(self, node);
     }
@@ -1557,12 +1517,30 @@ impl<'ast> Visit<'ast> for RequireAuthVisitor<'_> {
         if self.has_require_auth {
             return;
         }
-        if let Expr::MethodCall(mc) = node {
-            if (mc.method == "require_auth" || mc.method == "require_auth_for_args")
-                && self.is_tracked_addr(&mc.receiver)
-            {
-                self.has_require_auth = true;
-                return;
+        match node {
+            Expr::MethodCall(mc) => {
+                if (mc.method == "require_auth" || mc.method == "require_auth_for_args")
+                    && self.receiver_is_tracked(&mc.receiver)
+                {
+                    self.has_require_auth = true;
+                    return;
+                }
+                let method_name = mc.method.to_string();
+                if self.check_helper_auth(&method_name) {
+                    self.has_require_auth = true;
+                    return;
+                }
+            }
+            Expr::Call(call) => {
+                if let Expr::Path(p) = &*call.func {
+                    if let Some(seg) = p.path.segments.last() {
+                        let fn_name = seg.ident.to_string();
+                        if self.check_helper_auth(&fn_name) {
+                            self.has_require_auth = true;
+                            return;
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1570,14 +1548,23 @@ impl<'ast> Visit<'ast> for RequireAuthVisitor<'_> {
     }
 }
 
- fix/audit-136-138-139
-impl RequireAuthVisitor {
+impl RequireAuthVisitor<'_> {
+    fn receiver_is_tracked(&self, expr: &Expr) -> bool {
+        self.tracked_addrs.is_none() || self.is_tracked_addr(expr)
+    }
+
+    fn is_tracked_name(&self, name: &str) -> bool {
+        self.tracked_addrs
+            .as_ref()
+            .is_some_and(|tracked| tracked.contains(name))
+    }
+
     fn is_tracked_addr(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Path(p) => p
                 .path
                 .get_ident()
-                .is_some_and(|ident| self.tracked_addrs.contains(&ident.to_string())),
+                .is_some_and(|ident| self.is_tracked_name(&ident.to_string())),
             Expr::Reference(r) => self.is_tracked_addr(&r.expr),
             Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => self.is_tracked_addr(&u.expr),
             Expr::Paren(p) => self.is_tracked_addr(&p.expr),
@@ -1589,8 +1576,8 @@ impl RequireAuthVisitor {
             }
             _ => false,
         }
+    }
 
-impl RequireAuthVisitor<'_> {
     fn check_helper_auth(&mut self, name: &str) -> bool {
         if let Some(blocks) = self.helpers.get(name) {
             if self.visiting.insert(name.to_string()) {
@@ -1598,6 +1585,7 @@ impl RequireAuthVisitor<'_> {
                     let mut inner_visitor = RequireAuthVisitor {
                         helpers: self.helpers,
                         visiting: self.visiting.clone(),
+                        tracked_addrs: None,
                         has_require_auth: false,
                     };
                     inner_visitor.visit_block(block);
@@ -1610,7 +1598,6 @@ impl RequireAuthVisitor<'_> {
             }
         }
         false
- main
     }
 }
 
@@ -1620,29 +1607,269 @@ impl RequireAuthVisitor<'_> {
 struct StorageAccessVisitor {
     storage_type: Option<&'static str>,
     has_extend_ttl: bool,
+    /// Locals in scope bound to `.persistent()` or `.temporary()`, by name,
+    /// with the storage kind they read from (#640)
+    handles: HashMap<String, &'static str>,
 }
 
 impl<'ast> Visit<'ast> for StorageAccessVisitor {
     // A nested function's storage access is reported for that function only
     fn visit_item(&mut self, _node: &'ast Item) {}
 
+    // A local handle is in scope only until the end of the block declaring it
+    fn visit_block(&mut self, node: &'ast Block) {
+        let outer = self.handles.clone();
+        visit::visit_block(self, node);
+        self.handles = outer;
+    }
+
+    fn visit_local(&mut self, node: &'ast Local) {
+        // The initializer is evaluated before the new binding takes effect
+        visit::visit_local(self, node);
+        // Any binding of a name, even to an unrelated value, shadows a handle
+        let mut bound = HashSet::new();
+        extract_pat_idents(&node.pat, &mut bound);
+        for name in &bound {
+            self.handles.remove(name);
+        }
+        let kind = node
+            .init
+            .as_ref()
+            .and_then(|init| storage_handle_kind(&init.expr));
+        if let (Some(name), Some(kind)) = (single_binding_name(&node.pat), kind) {
+            self.handles.insert(name, kind);
+        }
+    }
+
     fn visit_expr(&mut self, node: &'ast Expr) {
         if let Expr::MethodCall(mc) = node {
             if mc.method == "extend_ttl" {
                 self.has_extend_ttl = true;
             }
-            // Check for .persistent().get() or .temporary().get() chain
-            if mc.method == "get" {
-                if let Expr::MethodCall(storage_call) = &*mc.receiver {
-                    if storage_call.method == "persistent" && self.storage_type.is_none() {
-                        self.storage_type = Some("persistent");
-                    } else if storage_call.method == "temporary" && self.storage_type.is_none() {
-                        self.storage_type = Some("temporary");
+            // A `get` on .persistent() or .temporary(), directly or through a handle
+            if mc.method == "get" && self.storage_type.is_none() {
+                self.storage_type = read_storage_kind(&mc.receiver, &self.handles);
+            }
+        }
+        visit::visit_expr(self, node);
+    }
+}
+
+/// The storage kind an expression is when it is `.persistent()` or
+/// `.temporary()`, looking through parentheses, groups and borrows (#640).
+fn storage_handle_kind(expr: &Expr) -> Option<&'static str> {
+    match expr {
+        Expr::MethodCall(call) if call.method == "persistent" => Some("persistent"),
+        Expr::MethodCall(call) if call.method == "temporary" => Some("temporary"),
+        Expr::Paren(p) => storage_handle_kind(&p.expr),
+        Expr::Group(g) => storage_handle_kind(&g.expr),
+        Expr::Reference(r) => storage_handle_kind(&r.expr),
+        _ => None,
+    }
+}
+
+/// The storage kind a `get` receiver reads from: a `.persistent()` or
+/// `.temporary()` call, or a local handle bound to one in scope (#640).
+fn read_storage_kind(
+    receiver: &Expr,
+    handles: &HashMap<String, &'static str>,
+) -> Option<&'static str> {
+    if let Expr::Path(path) = receiver {
+        return path
+            .path
+            .get_ident()
+            .and_then(|ident| handles.get(&ident.to_string()).copied());
+    }
+    storage_handle_kind(receiver)
+}
+
+/// The name a `let` binds when its pattern is a single identifier, with or
+/// without a type annotation.
+fn single_binding_name(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(ident) => Some(ident.ident.to_string()),
+        Pat::Type(pat_type) => single_binding_name(&pat_type.pat),
+        _ => None,
+    }
+}
+
+// ---- #641: direct unwrap of a storage get result ----------------------
+
+impl FunctionVisitor<'_> {
+    /// Rule 4 (#641): a persistent or temporary storage `get` unwrapped
+    /// directly, which panics when the entry is missing. Only that direct
+    /// chain is matched. A read stored in a binding first, `unwrap_or*`
+    /// fallbacks, and `unwrap` on an Option from anywhere else stay clean.
+    fn audit_storage_unwraps(&mut self, body: &syn::Block) {
+        if !self.runs(Rule::UncheckedStorageUnwrap) {
+            return;
+        }
+        let mut visitor = StorageUnwrapVisitor {
+            path: self.path.clone(),
+            findings: self.findings,
+        };
+        visitor.visit_block(body);
+    }
+}
+
+/// Visitor for rule 4 (#641). Nested items are skipped, since each function
+/// is audited against its own body.
+struct StorageUnwrapVisitor<'a> {
+    path: String,
+    findings: &'a mut Vec<Finding>,
+}
+
+impl<'ast> Visit<'ast> for StorageUnwrapVisitor<'_> {
+    fn visit_item(&mut self, _node: &'ast Item) {}
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == "unwrap" {
+            if let Expr::MethodCall(get) = &*node.receiver {
+                if get.method == "get" {
+                    if let Expr::MethodCall(storage) = &*get.receiver {
+                        if storage.method == "persistent" || storage.method == "temporary" {
+                            self.findings.push(Finding {
+                                file: self.path.clone(),
+                                line: node.method.span().start().line,
+                                column: None,
+                                rule: Rule::UncheckedStorageUnwrap.id(),
+                                severity: "warning",
+                                message: format!(
+                                    "unwraps a {} storage get result directly; a missing entry \
+                                     panics, so match on the Option instead",
+                                    storage.method
+                                ),
+                            });
+                        }
                     }
                 }
             }
         }
-        visit::visit_expr(self, node);
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
+// ---- #642: discarded checked arithmetic results ------------------------
+
+impl FunctionVisitor<'_> {
+    /// Rule 5 (#642): a checked arithmetic call on a known integer binding,
+    /// used as a statement so its Option result is discarded. Known integer
+    /// bindings are parameters and `let`s with an integer type (or an alias
+    /// of i128), or with an integer literal as their initializer. Other
+    /// receivers are not checked.
+    fn audit_unused_checked_arithmetic(&mut self, sig: &Signature, body: &syn::Block) {
+        if !self.runs(Rule::UnusedCheckedArithmetic) {
+            return;
+        }
+        let mut integer_bindings: HashSet<String> = HashSet::new();
+        for arg in &sig.inputs {
+            if let FnArg::Typed(pat_type) = arg {
+                if type_is_integer(&pat_type.ty, self.i128_aliases) {
+                    extract_pat_idents(&pat_type.pat, &mut integer_bindings);
+                }
+            }
+        }
+
+        let mut visitor = UnusedCheckedVisitor {
+            path: self.path.clone(),
+            fn_name: sig.ident.to_string(),
+            integer_bindings,
+            i128_aliases: self.i128_aliases,
+            findings: self.findings,
+        };
+        visitor.visit_block(body);
+    }
+}
+
+/// Visitor for rule 5 (#642). Nested items are skipped, since each function
+/// is audited against its own body.
+struct UnusedCheckedVisitor<'a> {
+    path: String,
+    fn_name: String,
+    integer_bindings: HashSet<String>,
+    i128_aliases: &'a HashSet<String>,
+    findings: &'a mut Vec<Finding>,
+}
+
+impl<'ast> Visit<'ast> for UnusedCheckedVisitor<'_> {
+    fn visit_item(&mut self, _node: &'ast Item) {}
+
+    fn visit_local(&mut self, node: &'ast Local) {
+        let mut is_integer = false;
+        if let Pat::Type(pat_type) = &node.pat {
+            if type_is_integer(&pat_type.ty, self.i128_aliases) {
+                is_integer = true;
+            }
+        }
+        if let Some(init) = &node.init {
+            if matches!(&*init.expr, Expr::Lit(lit) if matches!(&lit.lit, syn::Lit::Int(_))) {
+                is_integer = true;
+            }
+        }
+        if is_integer {
+            extract_pat_idents(&node.pat, &mut self.integer_bindings);
+        }
+        visit::visit_local(self, node);
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        // `expr;` drops the value. A tail expression, `let`, `return` or an
+        // operand of another expression keeps it, so only this shape is flagged.
+        if let syn::Stmt::Expr(Expr::MethodCall(call), Some(_)) = node {
+            let checked = matches!(
+                call.method.to_string().as_str(),
+                "checked_add"
+                    | "checked_sub"
+                    | "checked_mul"
+                    | "checked_div"
+                    | "checked_rem"
+                    | "checked_pow"
+            );
+            let on_integer = match &*call.receiver {
+                Expr::Path(p) => p
+                    .path
+                    .get_ident()
+                    .is_some_and(|ident| self.integer_bindings.contains(&ident.to_string())),
+                _ => false,
+            };
+            if checked && on_integer {
+                self.findings.push(Finding {
+                    file: self.path.clone(),
+                    line: call.method.span().start().line,
+                    column: None,
+                    rule: Rule::UnusedCheckedArithmetic.id(),
+                    severity: "warning",
+                    message: format!(
+                        "fn {} discards the result of {}; an overflow would go unnoticed, \
+                         so assign it or match on the Option",
+                        self.fn_name, call.method
+                    ),
+                });
+            }
+        }
+        visit::visit_stmt(self, node);
+    }
+}
+
+/// Whether a type is a primitive integer or an alias of i128 (see
+/// [`type_is_i128`]). References are looked through, as in the other type
+/// checks.
+fn type_is_integer(ty: &Type, aliases: &HashSet<String>) -> bool {
+    match ty {
+        Type::Reference(r) => type_is_integer(&r.elem, aliases),
+        Type::Group(g) => type_is_integer(&g.elem, aliases),
+        Type::Paren(p) => type_is_integer(&p.elem, aliases),
+        Type::Path(p) => {
+            type_is_i128(ty, aliases)
+                || p.path.segments.last().is_some_and(|seg| {
+                    [
+                        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
+                        "u128", "usize",
+                    ]
+                    .contains(&seg.ident.to_string().as_str())
+                })
+        }
+        _ => false,
     }
 }
 
@@ -1662,6 +1889,7 @@ mod tests {
         let findings = vec![Finding {
             file: "src/lib.rs".to_string(),
             line: 7,
+            column: None,
             rule: "missing-require-auth",
             severity: "warning",
             message: "fn pay takes Address parameter(s) [\"from\"]".to_string(),
@@ -1811,6 +2039,35 @@ fn pay(
             .map(|finding| finding.line)
             .collect();
         assert_eq!(lines, vec![6, 8], "{findings:?}");
+    }
+
+    #[test]
+    fn arithmetic_findings_report_the_operator_line_and_column() {
+        // Two expressions on one line get distinct columns (0-based 14 and 29).
+        let same_line = "fn f(a: i128, b: i128) {\n    let x = a + b; let y = a * b;\n}\n";
+        let mut findings = Vec::new();
+        audit_source(
+            same_line,
+            "test.rs",
+            &[Rule::UncheckedI128Arithmetic],
+            &mut findings,
+            &mut Vec::new(),
+        );
+        let positions: Vec<_> = findings.iter().map(|f| (f.line, f.column)).collect();
+        assert_eq!(positions, vec![(2, Some(15)), (2, Some(30))], "{findings:?}");
+
+        // A multiline expression reports the operator's own line and column.
+        let multiline = "fn pay(\n    amount: i128,\n) {\n    let first = amount\n        + 1;\n}\n";
+        let mut findings = Vec::new();
+        audit_source(
+            multiline,
+            "test.rs",
+            &[Rule::UncheckedI128Arithmetic],
+            &mut findings,
+            &mut Vec::new(),
+        );
+        let positions: Vec<_> = findings.iter().map(|f| (f.line, f.column)).collect();
+        assert_eq!(positions, vec![(5, Some(9))], "{findings:?}");
     }
 
     #[test]
@@ -2001,7 +2258,12 @@ pub fn outer(env: Env, owner: Address) {
         );
         assert_eq!(
             selected_rules(&[], &[UncheckedI128Arithmetic]).unwrap(),
-            vec![MissingRequireAuth, MissingTtlBump]
+            vec![
+                MissingRequireAuth,
+                MissingTtlBump,
+                UncheckedStorageUnwrap,
+                UnusedCheckedArithmetic
+            ]
         );
         assert_eq!(
             selected_rules(&[MissingTtlBump, MissingTtlBump], &[]).unwrap(),
@@ -2278,65 +2540,6 @@ impl Vault {
         );
     }
 
- fix/audit-136-138-139
-    #[test]
-    fn i128_remainder_negation_and_compound_assignments_are_flagged() {
-        let src = r#"
-fn ops(mut a: i128, b: i128) -> i128 {
-    let rem = a % b;
-    let neg = -a;
-    a += b;
-    a -= 1;
-    a *= 2;
-    a /= 3;
-    a %= 5;
-    let lit_neg = -1i128;
-    lit_neg
-}
-"#;
-        assert_eq!(
-            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
-            vec![
-                ("unchecked-i128-arithmetic", 3),
-                ("unchecked-i128-arithmetic", 4),
-                ("unchecked-i128-arithmetic", 5),
-                ("unchecked-i128-arithmetic", 6),
-                ("unchecked-i128-arithmetic", 7),
-                ("unchecked-i128-arithmetic", 8),
-                ("unchecked-i128-arithmetic", 9),
-            ]
-        );
-    }
-
-    #[test]
-    fn non_i128_remainder_negation_and_compound_assignments_are_not_flagged() {
-        let src = r#"
-fn safe_u64(mut a: u64, b: u64, mut c: i64) -> i64 {
-    let r = a % b;
-    a += b;
-    a -= 1;
-    a *= 2;
-    a /= 3;
-    a %= 5;
-    c = -c;
-    c
-}
-"#;
-        assert_eq!(
-            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
-            Vec::<(&'static str, usize)>::new()
-        );
-    }
-
-    #[test]
-    fn checked_and_saturating_method_chains_are_not_flagged() {
-        let src = r#"
-fn safe_chains(a: i128, b: i128, c: i128) -> Option<i128> {
-    let x = a.checked_add(b)?.checked_mul(c)?;
-    let y = x.saturating_add(1).wrapping_sub(2);
-    let z = i128::checked_div(y, 3)?;
-    Some(z)
-=======
     // ---- #153: auth and TTL checks read the AST, not formatting ----------
 
     #[test]
@@ -2368,6 +2571,36 @@ fn safe_chains(a: i128, b: i128, c: i128) -> Option<i128> {
         assert_eq!(
             rules_of(src, &[Rule::MissingTtlBump]),
             vec![("missing-ttl-bump", 1)]
+        );
+    }
+
+    // ---- #640: storage reads through a local handle ---------------------
+
+    #[test]
+    fn storage_reads_through_a_local_handle_keep_their_storage_kind() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().temporary();\n    let v = store.get(&k);\n}\n";
+        let mut findings = Vec::new();
+        audit_source(src, "test.rs", &[Rule::MissingTtlBump], &mut findings, &mut Vec::new());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!((findings[0].line, findings[0].rule), (1, "missing-ttl-bump"));
+        assert!(findings[0].message.contains("from temporary storage"), "{findings:?}");
+    }
+
+    #[test]
+    fn a_handle_shadowed_by_an_unrelated_value_stops_being_tracked() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().persistent();\n    let store = Vec::new();\n    let v = store.get(0);\n}\n";
+        assert_eq!(
+            rules_of(src, &[Rule::MissingTtlBump]),
+            Vec::<(&'static str, usize)>::new()
+        );
+    }
+
+    #[test]
+    fn extend_ttl_on_a_local_handle_satisfies_the_ttl_check() {
+        let src = "fn read(env: Env) {\n    let store = env.storage().persistent();\n    let v = store.get(&k);\n    store.extend_ttl(&k, 1, 1);\n}\n";
+        assert_eq!(
+            rules_of(src, &[Rule::MissingTtlBump]),
+            Vec::<(&'static str, usize)>::new()
         );
     }
 
@@ -2641,7 +2874,202 @@ fn add_ref(a: &i128) -> i128 {
 
 fn sub_mut_ref(a: &mut i128) -> i128 {
     *a - 2
- main
+}
+"#;
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            vec![
+                ("unchecked-i128-arithmetic", 3),
+                ("unchecked-i128-arithmetic", 7),
+            ]
+        );
+    }
+
+    #[test]
+    fn i128_simple_aliases_and_reference_bindings_are_detected() {
+        let src = r#"
+type Balance = i128;
+
+fn aliases(a: i128, b: Balance) -> i128 {
+    let alias = a;
+    let r = &a;
+    let deref_alias = *r;
+    let x = alias + 1;
+    let y = *r * 2;
+    let z = deref_alias - 3;
+    b / 2
+}
+"#;
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            vec![
+                ("unchecked-i128-arithmetic", 8),
+                ("unchecked-i128-arithmetic", 9),
+                ("unchecked-i128-arithmetic", 10),
+                ("unchecked-i128-arithmetic", 11),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_i128_aliases_and_references_are_not_flagged() {
+        let src = r#"
+fn safe_u128(a: u128) -> u128 {
+    let b = a;
+    let r = &b;
+    *r + 1
+}
+"#;
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            Vec::<(&'static str, usize)>::new()
+        );
+    }
+
+    // ---- #137: qualified Address parameter detection --------------------
+
+    #[test]
+    fn qualified_and_aliased_address_parameters_are_detected() {
+        let src = r#"
+use soroban_sdk::Address as AccountId;
+type UserAddress = soroban_sdk::Address;
+type ChainedAddress = UserAddress;
+
+#[contractimpl]
+impl Contract {
+    pub fn pay_qualified(to: soroban_sdk::Address) {}
+    pub fn pay_rooted(to: ::soroban_sdk::Address) {}
+    pub fn pay_ref_qualified(to: &soroban_sdk::Address) {}
+    pub fn pay_use_alias(to: AccountId) {}
+    pub fn pay_ref_use_alias(to: &AccountId) {}
+    pub fn pay_type_alias(to: UserAddress) {}
+    pub fn pay_chained_alias(to: ChainedAddress) {}
+}
+"#;
+        assert_eq!(auth_findings(src), vec![8, 9, 10, 11, 12, 13, 14]);
+    }
+
+    // ---- #641: direct unwrap of a storage get result -------------------
+
+    #[test]
+    fn direct_storage_get_unwraps_are_reported_at_the_unwrap_line_only() {
+        let direct = "fn f(env: Env) -> i128 {\n    let a = env\n        .storage()\n        .temporary()\n        .get(&K)\n        .unwrap();\n    env.storage().persistent().get::<_, i128>(&K).unwrap()\n}\n";
+        assert_eq!(
+            rules_of(direct, &[Rule::UncheckedStorageUnwrap]),
+            vec![
+                ("unchecked-storage-unwrap", 6),
+                ("unchecked-storage-unwrap", 7),
+            ]
+        );
+
+        // Fallbacks, a read held in a binding first, and unrelated Options
+        let clean = r#"
+fn f(env: Env, map: Map<u32, i128>, opt: Option<i128>) -> i128 {
+    let a = env.storage().persistent().get::<_, i128>(&K).unwrap_or(0);
+    let b = env.storage().temporary().get::<_, i128>(&K).unwrap_or_default();
+    let c = map.get(&1).unwrap();
+    let d = opt.unwrap();
+    let stored = env.storage().persistent().get::<_, i128>(&K);
+    let e = stored.unwrap();
+    a + b + c + d + e
+}
+"#;
+        assert_eq!(
+            rules_of(clean, &[Rule::UncheckedStorageUnwrap]),
+            Vec::<(&'static str, usize)>::new()
+        );
+
+        // A nested function's unwrap is reported once, for that function only,
+        // and the rule runs only when selected
+        let nested = "#[contractimpl]\nimpl C {\npub fn f(env: Env) -> i128 {\n    fn g(env: Env) -> i128 {\n        env.storage().temporary().get(&K).unwrap()\n    }\n    g(env)\n}\n}\n";
+        assert_eq!(
+            rules_of(nested, &[Rule::UncheckedStorageUnwrap]),
+            vec![("unchecked-storage-unwrap", 5)]
+        );
+        let mut all = rules_of(nested, &Rule::ALL);
+        all.sort();
+        assert_eq!(
+            all,
+            vec![("missing-ttl-bump", 4), ("unchecked-storage-unwrap", 5)]
+        );
+    }
+
+    // ---- #642: discarded checked arithmetic results --------------------
+
+    #[test]
+    fn discarded_checked_arithmetic_on_an_integer_binding_is_reported() {
+        let src = "type Balance = i128;\nfn f(a: u32, b: Balance) -> Option<u32> {\n    a.checked_add(b);\n    let s = a.checked_add(b);\n    let t: u32 = 7;\n    t.checked_sub(1);\n    let k = 3;\n    k.checked_mul(2);\n    a.checked_add(b).unwrap();\n    b.checked_rem(2);\n    a.checked_add(b)\n}\n";
+        let expected = vec![
+            ("unused-checked-arithmetic", 3),
+            ("unused-checked-arithmetic", 6),
+            ("unused-checked-arithmetic", 8),
+            ("unused-checked-arithmetic", 10),
+        ];
+        assert_eq!(rules_of(src, &[Rule::UnusedCheckedArithmetic]), expected);
+        // Only this rule can fire on this source, so the full rule set agrees
+        assert_eq!(rules_of(src, &Rule::ALL), expected);
+
+        // Receivers that are not known integers are not checked
+        let non_integer = "fn g(v: Vec<u32>, x: Foo) {\n    v.checked_add(1);\n    x.checked_sub(1);\n}\n";
+        assert_eq!(
+            rules_of(non_integer, &[Rule::UnusedCheckedArithmetic]),
+            Vec::<(&'static str, usize)>::new()
+        );
+
+        // A nested function is audited for its own bindings, once
+        let nested = "fn outer(a: u32) {\n    fn inner(b: u32) {\n        b.checked_add(1);\n    }\n    a.checked_add(1);\n}\n";
+        let mut found = rules_of(nested, &[Rule::UnusedCheckedArithmetic]);
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("unused-checked-arithmetic", 3),
+                ("unused-checked-arithmetic", 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn i128_remainder_negation_and_compound_assignments_are_flagged() {
+        let src = r#"
+fn ops(mut a: i128, b: i128) -> i128 {
+    let rem = a % b;
+    let neg = -a;
+    a += b;
+    a -= 1;
+    a *= 2;
+    a /= 3;
+    a %= 5;
+    let lit_neg = -1i128;
+    lit_neg
+}
+"#;
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            vec![
+                ("unchecked-i128-arithmetic", 3),
+                ("unchecked-i128-arithmetic", 4),
+                ("unchecked-i128-arithmetic", 5),
+                ("unchecked-i128-arithmetic", 6),
+                ("unchecked-i128-arithmetic", 7),
+                ("unchecked-i128-arithmetic", 8),
+                ("unchecked-i128-arithmetic", 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_i128_remainder_negation_and_compound_assignments_are_not_flagged() {
+        let src = r#"
+fn safe_u64(mut a: u64, b: u64, mut c: i64) -> i64 {
+    let r = a % b;
+    a += b;
+    a -= 1;
+    a *= 2;
+    a /= 3;
+    a %= 5;
+    c = -c;
+    c
 }
 "#;
         assert_eq!(
@@ -2651,7 +3079,22 @@ fn sub_mut_ref(a: &mut i128) -> i128 {
     }
 
     #[test]
- fix/audit-136-138-139
+    fn checked_and_saturating_method_chains_are_not_flagged() {
+        let src = r#"
+fn safe_chains(a: i128, b: i128, c: i128) -> Option<i128> {
+    let x = a.checked_add(b)?.checked_mul(c)?;
+    let y = x.saturating_add(1).wrapping_sub(2);
+    let z = i128::checked_div(y, 3)?;
+    Some(z)
+}
+"#;
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            Vec::<(&'static str, usize)>::new()
+        );
+    }
+
+    #[test]
     fn unchecked_method_forms_and_mixed_chains_are_flagged() {
         let src = r#"
 use core::ops::Add;
@@ -2666,36 +3109,18 @@ fn mixed(a: i128, b: i128, c: i128) -> i128 {
     let m7 = a.checked_add(b + c).unwrap();
     let m8 = a.saturating_add(b) * 2;
     m1 + m2 + m3 + m4 + m5 + m6 + m7 + m8
-
-    fn i128_simple_aliases_and_reference_bindings_are_detected() {
-        let src = r#"
-type Balance = i128;
-
-fn aliases(a: i128, b: Balance) -> i128 {
-    let alias = a;
-    let r = &a;
-    let deref_alias = *r;
-    let x = alias + 1;
-    let y = *r * 2;
-    let z = deref_alias - 3;
-    b / 2
- main
 }
 "#;
         assert_eq!(
             rules_of(src, &[Rule::UncheckedI128Arithmetic]),
             vec![
- fix/audit-136-138-139
                 ("unchecked-i128-arithmetic", 5),
                 ("unchecked-i128-arithmetic", 6),
                 ("unchecked-i128-arithmetic", 7),
-
- main
                 ("unchecked-i128-arithmetic", 8),
                 ("unchecked-i128-arithmetic", 9),
                 ("unchecked-i128-arithmetic", 10),
                 ("unchecked-i128-arithmetic", 11),
- fix/audit-136-138-139
                 ("unchecked-i128-arithmetic", 12),
                 ("unchecked-i128-arithmetic", 13),
             ]
@@ -2747,46 +3172,5 @@ impl Contract {
 }
 "#;
         assert_eq!(auth_findings(src), Vec::<usize>::new());
-            ]
-        );
-    }
-
-    #[test]
-    fn non_i128_aliases_and_references_are_not_flagged() {
-        let src = r#"
-fn safe_u128(a: u128) -> u128 {
-    let b = a;
-    let r = &b;
-    *r + 1
-}
-"#;
-        assert_eq!(
-            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
-            Vec::<(&'static str, usize)>::new()
-        );
-    }
-
-    // ---- #137: qualified Address parameter detection --------------------
-
-    #[test]
-    fn qualified_and_aliased_address_parameters_are_detected() {
-        let src = r#"
-use soroban_sdk::Address as AccountId;
-type UserAddress = soroban_sdk::Address;
-type ChainedAddress = UserAddress;
-
-#[contractimpl]
-impl Contract {
-    pub fn pay_qualified(to: soroban_sdk::Address) {}
-    pub fn pay_rooted(to: ::soroban_sdk::Address) {}
-    pub fn pay_ref_qualified(to: &soroban_sdk::Address) {}
-    pub fn pay_use_alias(to: AccountId) {}
-    pub fn pay_ref_use_alias(to: &AccountId) {}
-    pub fn pay_type_alias(to: UserAddress) {}
-    pub fn pay_chained_alias(to: ChainedAddress) {}
-}
-"#;
-        assert_eq!(auth_findings(src), vec![8, 9, 10, 11, 12, 13, 14]);
- main
     }
 }

@@ -80,7 +80,7 @@ pub enum Commands {
     Limits(limits::LimitsArgs),
     /// Static checks over a contract crate (not a security product)
     ///
-    /// Parses every .rs file under PATH and reports three patterns:
+    /// Parses every .rs file under PATH and reports these patterns:
     ///   - a contract entry point (a `pub fn` of a `#[contractimpl]` impl, or
     ///     any fn of a `#[contractimpl]` trait impl) taking an Address
     ///     parameter that never calls require_auth
@@ -88,6 +88,10 @@ pub enum Commands {
     ///     checked_/saturating_/wrapping_ call
     ///   - a persistent()/temporary() storage read with no extend_ttl in the
     ///     same function
+    ///   - a persistent()/temporary() `get` whose result is unwrapped
+    ///     directly, which panics when the entry is missing
+    ///   - a checked_ arithmetic call (add, sub, mul, div, rem, pow) on an
+    ///     integer binding, used as a statement so its result is discarded
     ///
     /// Each function is checked against its own body; functions nested in it
     /// are checked separately, so each finding is reported once. Use --rule
