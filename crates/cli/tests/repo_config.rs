@@ -527,12 +527,45 @@ fn validation_report_records_versions_and_rerun_policy() {
     }
 }
 
+/// Line-shape check of the issue chooser config. Returns the first problem.
+fn check_issue_config(config: &str) -> Result<(), String> {
+    // YAML forbids tabs in indentation, so report them before anything else.
+    if let Some(index) = config.lines().position(|line| {
+        line.chars()
+            .take_while(|c| c.is_whitespace())
+            .any(|c| c == '\t')
+    }) {
+        return Err(format!("line {}: tab in indentation", index + 1));
+    }
+    if !config.lines().any(|l| l == "blank_issues_enabled: false") {
+        return Err("blank issues must be disabled".into());
+    }
+    let urls: Vec<&str> = config
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("url: "))
+        .collect();
+    match urls[..] {
+        [url] if url.ends_with("/issues?q=is%3Aissue+sort%3Aupdated-desc") => Ok(()),
+        _ => Err(format!("expected exactly one search link, found {urls:?}")),
+    }
+}
+
 #[test]
 fn issue_config_prompts_authors_to_search_existing_issues() {
     let config = read(".github/ISSUE_TEMPLATE/config.yml");
+    assert_eq!(check_issue_config(&config), Ok(()));
     assert!(config.contains("contact_links:"));
     assert!(config.contains("Search existing issues before opening a new one"));
-    assert!(config.contains("/issues?q=is%3Aissue+sort%3Aupdated-desc"));
+}
+
+#[test]
+fn issue_config_check_rejects_tab_indentation() {
+    let fixture = "blank_issues_enabled: false\ncontact_links:\n\t- name: Search\n\
+                   \t\turl: https://example.com/issues?q=is%3Aissue+sort%3Aupdated-desc\n";
+    assert_eq!(
+        check_issue_config(fixture),
+        Err("line 3: tab in indentation".into())
+    );
 }
 
 #[test]
