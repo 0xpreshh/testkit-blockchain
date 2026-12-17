@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -102,6 +103,9 @@ pub struct LimitsArgs {
         allow_negative_numbers = true
     )]
     step: i64,
+    /// Inclusive directional bound: never probe past this value in the direction of --step (default: the type's search ceiling)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    stop: Option<i64>,
     // Results are read back in ramp order, so the boundary matches a sequential
     // run. Probes past the first failure are discarded; see BUILD_SPEC.md.
     /// Probe up to N ramp values at once (1 to 8, default 1).
@@ -323,7 +327,7 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         load(&args.contract, &args.function, &args.ramp, args.auth_mode)?;
     validate_bool_defaults(&function, &bool_defaults)?;
     let (plan, ceiling_index) =
-        ramp_plan(args.start, args.step, &function.inputs[ramp_index].type_)?;
+        ramp_plan(args.start, args.step, args.stop, &function.inputs[ramp_index].type_)?;
     let preview = build_args(&env, &function, ramp_index, &bool_defaults, plan.start)?;
     if args.dry_run {
         println!(
@@ -343,8 +347,11 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
             quote(args.contract.display())
         ))
     })?;
-    let scratch = ProbeScratch::create()?;
     let mut failure_kinds: BTreeMap<u32, ProbeExit> = BTreeMap::new();
+    // Names the current search phase (ladder / refinement / verification)
+    // for verbose diagnostics.
+    let phase = Cell::new("ladder");
+    let phase_interval = Cell::new(String::new());
 
     // Runs one batch of probes concurrently, then logs them in ramp order.
     // Returns `None` when the run is cancelled before the batch starts.
@@ -357,7 +364,6 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         let results = probe_concurrently(indices, |index| {
             run_probe_process(
                 &self_exe,
-                &scratch,
                 &contract,
                 &args,
                 plan.value_at(index),
@@ -373,7 +379,9 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
             let result = result?;
             let value = plan.value_at(*index);
             out.detail(format!(
-                "probe {}={value}: {}",
+                "phase={}{} probe {}={value}: {}",
+                phase.get(),
+                phase_interval.get(),
                 args.ramp,
                 result.outcome.label()
             ));
@@ -382,11 +390,16 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
                     out.detail(format!("  child stderr: {line}"));
                 }
             }
-            let ok = match result.outcome {
-                ProbeExit::Success => true,
+            match result.outcome {
+                ProbeExit::Success => outcomes.push(true),
                 ProbeExit::ContractRejected | ProbeExit::HostAborted => {
                     failure_kinds.insert(*index, result.outcome);
-                    false
+                    outcomes.push(false);
+                }
+                // Speculative errors after a decisive rejection must not
+                // replace known boundary evidence (issue #614).
+                ProbeExit::TimedOut | ProbeExit::LaunchFailed(_) if outcomes.iter().any(|ok| !ok) => {
+                    break;
                 }
                 ProbeExit::TimedOut => {
                     return Err(CliError(format!(
@@ -401,13 +414,18 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
                     )));
                 }
                 ProbeExit::Cancelled => return Ok(None),
-            };
-            outcomes.push(ok);
+            }
         }
         Ok(Some(outcomes))
     };
 
     // Find a failing upper bound by doubling. A Vec ramp stops at its item cap.
+    phase.set("ladder");
+    phase_interval.set(format!(
+        " [{}..={}]",
+        plan.value_at(if ENABLE_ZERO_PROBE { 0 } else { 1 }),
+        plan.value_at(ceiling_index)
+    ));
     let (ladder_ok, ladder_failed) =
         match find_ladder_bounds(args.jobs, ceiling_index, &mut probe_batch)? {
             Search::Done(bounds) => bounds,
@@ -435,6 +453,12 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     // tighter bound, if we found one.
     let mut best = last_ok;
     if let Some(hi_start) = ladder_failed {
+        phase.set("refinement");
+        phase_interval.set(format!(
+            " [{}..={}]",
+            plan.value_at(last_ok),
+            plan.value_at(hi_start)
+        ));
         best = match refine_boundary(last_ok, hi_start, args.jobs, &mut probe_batch)? {
             Search::Done(boundary) => boundary,
             Search::Cancelled { last_ok } => {
@@ -443,15 +467,21 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         };
 
         // Monotonicity sampling (issue #186) after refinement
-        if !CANCELLED.load(Ordering::Relaxed)
-            && !sample_monotonicity(best, hi_start, 3, &mut probe_batch)?
-        {
-            eprintln!(
-                "warning: potential non-monotonic behavior detected: {} failed between known-success {} and known-failure {}",
-                args.ramp,
+        if !CANCELLED.load(Ordering::Relaxed) {
+            phase.set("verification");
+            phase_interval.set(format!(
+                " [{}..={}]",
                 plan.value_at(best),
                 plan.value_at(hi_start)
-            );
+            ));
+            if !sample_monotonicity(best, hi_start, 3, &mut probe_batch)? {
+                eprintln!(
+                    "warning: potential non-monotonic behavior detected: {} failed between known-success {} and known-failure {}",
+                    args.ramp,
+                    plan.value_at(best),
+                    plan.value_at(hi_start)
+                );
+            }
         }
     }
 
@@ -747,17 +777,27 @@ impl Drop for ProbeScratch {
     }
 }
 
-/// Run one isolated probe. Quiet runs discard diagnostics as before.
+/// Run one isolated probe. Each call gets its own scratch directory so
+/// concurrent children cannot collide on fixed-name temporary files.
+/// Quiet runs discard diagnostics as before.
 /// Verbose runs drain stderr concurrently and retain no more than 8 KiB.
 fn run_probe_process(
     self_exe: &Path,
-    scratch: &ProbeScratch,
     contract: &Path,
     args: &LimitsArgs,
     value: i64,
     timeout: Duration,
     verbose: bool,
 ) -> ProbeResult {
+    let scratch = match ProbeScratch::create() {
+        Ok(scratch) => scratch,
+        Err(error) => {
+            return ProbeResult {
+                outcome: ProbeExit::LaunchFailed(error.0),
+                diagnostic: None,
+            };
+        }
+    };
     let mut command = Command::new(self_exe);
     command
         .current_dir(scratch.path())
@@ -868,6 +908,44 @@ fn probe_concurrently(
             })
             .collect()
     })
+}
+
+/// Fold a batch of probe outcomes in search order. A decisive rejection or
+/// abort ends the batch; later speculative errors (timeout, launch failure)
+/// are ignored so they cannot replace known boundary evidence. A timeout or
+/// launch failure before any decisive outcome is a hard error.
+fn fold_probe_batch(
+    entries: impl IntoIterator<Item = (u32, ProbeResult)>,
+    failure_kinds: &mut BTreeMap<u32, ProbeExit>,
+    probe_timeout: u64,
+) -> Result<Option<Vec<bool>>, CliError> {
+    let mut outcomes = Vec::new();
+    for (index, result) in entries {
+        match result.outcome {
+            ProbeExit::Success => outcomes.push(true),
+            ProbeExit::ContractRejected | ProbeExit::HostAborted => {
+                failure_kinds.insert(index, result.outcome);
+                outcomes.push(false);
+            }
+            ProbeExit::TimedOut | ProbeExit::LaunchFailed(_)
+                if outcomes.iter().any(|ok| !ok) =>
+            {
+                break;
+            }
+            ProbeExit::TimedOut => {
+                return Err(CliError(format!(
+                    "probe index {index} timed out after {probe_timeout} seconds; inspect the contract or increase --probe-timeout"
+                )));
+            }
+            ProbeExit::LaunchFailed(reason) => {
+                return Err(CliError(format!(
+                    "failed to launch probe index {index}: {reason}; check the executable and use --verbose"
+                )));
+            }
+            ProbeExit::Cancelled => return Ok(None),
+        }
+    }
+    Ok(Some(outcomes))
 }
 
 /// The doubling ladder value after `value`, or `None` past `ceiling`.
@@ -1027,8 +1105,12 @@ pub fn run_probe(args: ProbeArgs) -> Result<bool, CliError> {
     let (contract_id, env, function, ramp_index) =
         load(&args.contract, &args.function, &args.ramp, args.auth_mode)?;
     validate_bool_defaults(&function, &bool_defaults)?;
+ fix/limits-probe-measurement-608-609-610-611
     let mut budget = env.cost_estimate().budget();
     budget.reset_default();
+
+    validate_probe_value(&function.inputs[ramp_index].type_, args.value)?;
+ main
     let args_vec = build_args(&env, &function, ramp_index, &bool_defaults, args.value)?;
     let func = Symbol::new(&env, &args.function);
     let accepted = invoke_succeeds(&env, &contract_id, &func, args_vec);
@@ -1515,6 +1597,19 @@ fn invoke_succeeds(env: &Env, contract_id: &Address, func: &Symbol, args: SVec<V
     )
 }
 
+/// Checks a direct hidden-probe value against the same domain the public
+/// search uses ([`ramp_limits`]), before any contract invocation.
+fn validate_probe_value(type_: &ScSpecTypeDef, value: i64) -> Result<(), CliError> {
+    let (lo, hi) = ramp_limits(type_)?;
+    if !(lo..=hi).contains(&value) {
+        return Err(CliError(format!(
+            "ramp value {value} is outside the values a {} ramp can take ({lo} to {hi})",
+            quote(type_name(type_))
+        )));
+    }
+    Ok(())
+}
+
 fn ramp_val(env: &Env, type_: &ScSpecTypeDef, ramp_value: i64) -> Result<Val, CliError> {
     match type_ {
         ScSpecTypeDef::U32 => Ok(ramp_int::<u32>(ramp_value, type_)?.into_val(env)),
@@ -1595,10 +1690,15 @@ fn ramp_limits(type_: &ScSpecTypeDef) -> Result<(i64, i64), CliError> {
     Ok((lo.max(-cap), hi.min(cap)))
 }
 
-/// Checks `--start` and `--step` against the ramp parameter's type. Returns
-/// the search plan and the largest search index it may use.
-fn ramp_plan(start: i64, step: i64, type_: &ScSpecTypeDef) -> Result<(RampPlan, u32), CliError> {
-    let (lo, hi) = ramp_limits(type_)?;
+/// Checks `--start`, `--step` and `--stop` against the ramp parameter's type.
+/// Returns the search plan and the largest search index it may use.
+fn ramp_plan(
+    start: i64,
+    step: i64,
+    stop: Option<i64>,
+    type_: &ScSpecTypeDef,
+) -> Result<(RampPlan, u32), CliError> {
+    let (mut lo, mut hi) = ramp_limits(type_)?;
     let ty = quote(type_name(type_));
     if !(lo..=hi).contains(&start) {
         return Err(CliError(format!(
@@ -1614,6 +1714,28 @@ fn ramp_plan(start: i64, step: i64, type_: &ScSpecTypeDef) -> Result<(RampPlan, 
         return Err(CliError(format!(
             "--step {step} is larger than the range of a {ty} ramp ({lo} to {hi})"
         )));
+    }
+    if let Some(stop) = stop {
+        if !(lo..=hi).contains(&stop) {
+            return Err(CliError(format!(
+                "--stop {stop} is outside the values a {ty} ramp can take ({lo} to {hi})"
+            )));
+        }
+        if step > 0 {
+            if stop < start {
+                return Err(CliError(format!(
+                    "--stop {stop} is behind --start {start}; a positive --step probes upwards"
+                )));
+            }
+            hi = hi.min(stop);
+        } else {
+            if stop > start {
+                return Err(CliError(format!(
+                    "--stop {stop} is behind --start {start}; a negative --step probes downwards"
+                )));
+            }
+            lo = lo.max(stop);
+        }
     }
     let plan = RampPlan { start, step };
     Ok((plan, plan.max_index(lo, hi)))
@@ -2036,6 +2158,7 @@ mod tests {
                 ramp: "amount".into(),
                 start: 0,
                 step: 1,
+                stop: None,
                 jobs,
                 probe_timeout: 120,
                 repeat: 1,
@@ -2064,6 +2187,7 @@ mod tests {
             ramp: "amount".into(),
             start: 0,
             step: 1,
+                stop: None,
             jobs: 1,
             probe_timeout: 120,
             repeat: 1,
@@ -2584,7 +2708,7 @@ mod tests {
     #[test]
     fn a_custom_start_probes_from_that_value_and_reports_values() {
         // Values are 40 + index, so successes are the values up to 1000.
-        let (plan, ceiling) = ramp_plan(40, 1, &ScSpecTypeDef::U32).unwrap();
+        let (plan, ceiling) = ramp_plan(40, 1, None, &ScSpecTypeDef::U32).unwrap();
         assert_eq!(plan.value_at(0), 40);
         assert_eq!(plan.value_at(4), 44);
         assert_eq!(
@@ -2598,7 +2722,7 @@ mod tests {
     #[test]
     fn a_negative_step_probes_downwards_into_negative_values() {
         // An i32 ramp from 0 stepping by -1 succeeds while the value stays >= -300.
-        let (plan, ceiling) = ramp_plan(0, -1, &ScSpecTypeDef::I32).unwrap();
+        let (plan, ceiling) = ramp_plan(0, -1, None, &ScSpecTypeDef::I32).unwrap();
         assert_eq!(plan.value_at(4), -4);
         assert_eq!(
             boundary_value(plan, ceiling, |value| value >= -300),
@@ -2609,23 +2733,23 @@ mod tests {
     #[test]
     fn start_and_step_are_checked_against_the_ramp_type() {
         let vec_ramp = vec_of(ScSpecTypeDef::Address);
-        let outside = ramp_plan(-1, 1, &ScSpecTypeDef::U32).unwrap_err();
+        let outside = ramp_plan(-1, 1, None, &ScSpecTypeDef::U32).unwrap_err();
         assert!(
             outside
                 .0
                 .contains("--start -1 is outside the values a `u32` ramp can take (0 to 16777216)"),
             "{outside}"
         );
-        let zero_step = ramp_plan(0, 0, &ScSpecTypeDef::U32).unwrap_err();
+        let zero_step = ramp_plan(0, 0, None, &ScSpecTypeDef::U32).unwrap_err();
         assert!(zero_step.0.contains("--step must not be 0"), "{zero_step}");
-        let too_long = ramp_plan(0, 2000, &vec_ramp).unwrap_err();
+        let too_long = ramp_plan(0, 2000, None, &vec_ramp).unwrap_err();
         assert!(
             too_long.0.contains(
                 "--step 2000 is larger than the range of a `Vec<Address>` ramp (0 to 1024)"
             ),
             "{too_long}"
         );
-        assert!(ramp_plan(0, 2, &vec_ramp).is_ok());
+        assert!(ramp_plan(0, 2, None, &vec_ramp).is_ok());
     }
 
     #[test]
@@ -2663,6 +2787,7 @@ mod tests {
                 ramp: "amount".into(),
                 start: 0,
                 step: 1,
+                stop: None,
                 jobs: 1,
                 probe_timeout: 120,
                 repeat,

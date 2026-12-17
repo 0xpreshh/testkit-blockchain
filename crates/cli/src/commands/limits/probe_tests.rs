@@ -20,6 +20,7 @@ fn json_reports_the_boundary_without_removing_legacy_fields() {
         ramp: "amount".into(),
         start: 0,
         step: 1,
+        stop: None,
         jobs: 1,
         probe_timeout: 120,
         repeat: 1,
@@ -71,6 +72,7 @@ fn json_reports_repeat_spread_and_generated_items_for_vec_ramps() {
         ramp: "recipients".into(),
         start: 0,
         step: 1,
+        stop: None,
         jobs: 1,
         probe_timeout: 120,
         repeat: 3,
@@ -129,6 +131,7 @@ fn zero_timeout_is_rejected_before_accessing_a_contract() {
         ramp: "amount".into(),
         start: 0,
         step: 1,
+        stop: None,
         jobs: 1,
         probe_timeout: 0,
         repeat: 1,
@@ -167,7 +170,6 @@ fn executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 #[cfg(unix)]
 fn run_script_probe(
     executable: &Path,
-    scratch: &ProbeScratch,
     args: &LimitsArgs,
     value: i64,
     timeout: Duration,
@@ -177,7 +179,6 @@ fn run_script_probe(
     for _ in 0..ETXTBSY_RETRIES {
         let result = run_probe_process(
             executable,
-            scratch,
             Path::new("fixture.wasm"),
             args,
             value,
@@ -193,7 +194,6 @@ fn run_script_probe(
     }
     run_probe_process(
         executable,
-        scratch,
         Path::new("fixture.wasm"),
         args,
         value,
@@ -210,6 +210,7 @@ fn fixture_args() -> LimitsArgs {
         ramp: "amount".into(),
         start: 0,
         step: 1,
+        stop: None,
         jobs: 1,
         probe_timeout: 120,
         repeat: 1,
@@ -240,18 +241,17 @@ fn subprocess_exit_classification_and_verbose_output() {
         ),
     ] {
         let executable = executable_script(temp.path(), name, shell);
-        let verbose = run_script_probe(&executable, &temp, &args, 17, Duration::from_secs(5), true);
+        let verbose = run_script_probe(&executable, &args, 17, Duration::from_secs(5), true);
         assert_eq!(verbose.outcome, expected, "{name}");
         if name == "rejection" {
             assert!(verbose.diagnostic.unwrap().contains("contract-rejected"));
             let quiet =
-                run_script_probe(&executable, &temp, &args, 17, Duration::from_secs(5), false);
+                run_script_probe(&executable, &args, 17, Duration::from_secs(5), false);
             assert!(quiet.diagnostic.is_none());
         }
     }
     let missing = run_probe_process(
         &temp.path().join("missing"),
-        &temp,
         Path::new("fixture.wasm"),
         &args,
         17,
@@ -269,7 +269,6 @@ fn hung_subprocess_times_out_and_is_reaped() {
     let start = Instant::now();
     let result = run_script_probe(
         &executable,
-        &temp,
         &fixture_args(),
         19,
         Duration::from_millis(75),
@@ -290,7 +289,6 @@ fn verbose_diagnostics_are_bounded() {
     );
     let result = run_script_probe(
         &executable,
-        &temp,
         &fixture_args(),
         3,
         Duration::from_secs(5),
@@ -302,6 +300,7 @@ fn verbose_diagnostics_are_bounded() {
     assert!(stderr.contains("child stderr truncated at 8192 bytes"));
 }
 
+ fix/limits-probe-measurement-608-609-610-611
 // --- #608: zero-length Vec ramps must not generate a throwaway element ---
 
 fn vec_of(element: ScSpecTypeDef) -> ScSpecTypeDef {
@@ -429,10 +428,68 @@ fn successful_measurements_return_the_checked_resource_response() {
     )
     .unwrap();
     assert_eq!((instructions, memory_bytes), (11, 22));
+
+#[test]
+fn probe_values_are_checked_against_public_search_bounds() {
+    // Above the scalar ceiling and a negative unsigned value are rejected.
+    assert!(validate_probe_value(&ScSpecTypeDef::U32, i64::from(SEARCH_CEILING) + 1).is_err());
+    assert!(validate_probe_value(&ScSpecTypeDef::U32, -1).is_err());
+    // Exact valid endpoints, including the negative bound for a signed type.
+    assert!(validate_probe_value(&ScSpecTypeDef::U32, 0).is_ok());
+    assert!(validate_probe_value(&ScSpecTypeDef::U32, i64::from(SEARCH_CEILING)).is_ok());
+    assert!(validate_probe_value(&ScSpecTypeDef::I32, -i64::from(SEARCH_CEILING)).is_ok());
+    assert!(validate_probe_value(&ScSpecTypeDef::I32, i64::from(SEARCH_CEILING)).is_ok());
+}
+
+#[test]
+fn stop_is_an_inclusive_directional_bound() {
+    // Ascending, step that does not land on stop: never probe past stop.
+    let (plan, ceiling) = ramp_plan(0, 3, Some(10), &ScSpecTypeDef::I32).unwrap();
+    assert!(plan.value_at(ceiling) <= 10);
+    assert!(plan.value_at(ceiling + 1) > 10);
+    // Descending likewise.
+    let (plan, ceiling) = ramp_plan(0, -3, Some(-10), &ScSpecTypeDef::I32).unwrap();
+    assert!(plan.value_at(ceiling) >= -10);
+    assert!(plan.value_at(ceiling + 1) < -10);
+    // A bound behind the start is rejected.
+    assert!(ramp_plan(10, 1, Some(5), &ScSpecTypeDef::I32).is_err());
+    assert!(ramp_plan(10, -1, Some(15), &ScSpecTypeDef::I32).is_err());
+}
+
+#[test]
+fn later_speculative_errors_do_not_replace_a_known_rejection() {
+    // Rejection followed by timeout is the same as a single-worker search
+    // that stops at the rejection.
+    let mut failure_kinds = BTreeMap::new();
+    let outcomes = fold_probe_batch(
+        [
+            (1u32, ProbeResult { outcome: ProbeExit::ContractRejected, diagnostic: None }),
+            (2u32, ProbeResult { outcome: ProbeExit::TimedOut, diagnostic: None }),
+        ],
+        &mut failure_kinds,
+        120,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcomes, vec![false]);
+    assert_eq!(failure_kinds.get(&1), Some(&ProbeExit::ContractRejected));
+    // A timeout before any decisive outcome remains a hard error.
+    let err = fold_probe_batch(
+        [
+            (1u32, ProbeResult { outcome: ProbeExit::TimedOut, diagnostic: None }),
+            (2u32, ProbeResult { outcome: ProbeExit::ContractRejected, diagnostic: None }),
+        ],
+        &mut BTreeMap::new(),
+        120,
+    )
+    .unwrap_err();
+    assert!(err.0.contains("timed out"), "{err}");
+ main
 }
 
 #[cfg(unix)]
 #[test]
+ fix/limits-probe-measurement-608-609-610-611
 fn malformed_measure_response_is_a_controlled_error() {
     let temp = ProbeScratch::create().unwrap();
     let executable = executable_script(temp.path(), "measure-bad", "echo oops");
@@ -447,4 +504,26 @@ fn malformed_measure_response_is_a_controlled_error() {
     )
     .expect_err("malformed response is refused");
     assert!(err.0.contains("measurement response"), "{err}");
+
+fn concurrent_probes_use_independent_scratch_directories() {
+    let host = ProbeScratch::create().unwrap();
+    let a = executable_script(
+        host.path(),
+        "iso-a",
+        "echo A > same.txt; sleep 0.15; test \"$(cat same.txt)\" = A",
+    );
+    let b = executable_script(
+        host.path(),
+        "iso-b",
+        "echo B > same.txt; sleep 0.15; test \"$(cat same.txt)\" = B",
+    );
+    let args = fixture_args();
+    let results = probe_concurrently(&[1u32, 2u32], |which| {
+        let exe = if which == 1 { &a } else { &b };
+        run_probe_process(exe, Path::new("fixture.wasm"), &args, 1, Duration::from_secs(5), false)
+    });
+    for result in results {
+        assert_eq!(result.unwrap().outcome, ProbeExit::Success);
+    }
+ main
 }
