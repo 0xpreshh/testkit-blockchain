@@ -69,6 +69,9 @@ Options:
           
           [default: 1]
 
+      --stop <N>
+          Inclusive directional bound: never probe past this value in the direction of --step (default: the type's search ceiling)
+
       --jobs <N>
           Probe up to N ramp values at once (1 to 8, default 1)
           
