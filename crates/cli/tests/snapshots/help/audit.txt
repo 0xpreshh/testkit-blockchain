@@ -96,6 +96,14 @@ Options:
           comma-separated), e.g. generated or vendored code. Same syntax as
           --include and applied after it; skipped directories are not read
 
+      --stdin-name <NAME>
+          Display-only path reported for findings when PATH is `-`. Never
+          opened on the filesystem. Rejected for filesystem input
+
+      --list-rules
+          List built-in audit rules and their IDs, then exit. Reads no
+          source files and works in an empty directory
+
   -h, --help
           Print help (see a summary with '-h')
 
