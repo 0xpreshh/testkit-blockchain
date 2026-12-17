@@ -30,6 +30,36 @@ mod parse_robustness_tests {
         }
     }
 
+    /// Runs `audit --json` on `source` and returns the JSON document, so the
+    /// skipped list can be inspected independently of findings (#647).
+    fn audit_source_json(source: &str) -> String {
+        let output = Command::new("cargo")
+            .args(["run", "--bin", "soroban-testkit", "--", "audit", "-", "--json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(source.as_bytes())?;
+                }
+                child.wait_with_output()
+            })
+            .expect("failed to run audit");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    /// A valid fixture must have zero skipped files.
+    fn assert_parses(source: &str) {
+        let json = audit_source_json(source);
+        assert!(
+            json.contains("\"skipped\":[]"),
+            "valid fixture was skipped: {json}"
+        );
+    }
+
     #[test]
     fn test_parse_rust_2021_async_fn() {
         // Rust 2021 edition: async fn syntax
@@ -49,9 +79,7 @@ impl Contract {
 "#;
 
         // Should parse without error (async not supported in Soroban but parser should handle)
-        let result = audit_source(source);
-        // Parser should not crash, may report findings or parse error
-        assert!(result.is_ok() || result.unwrap_err().contains("parse"));
+        assert_parses(source);
     }
 
     #[test]
@@ -72,8 +100,7 @@ impl Contract {
 }
 "#;
 
-        let result = audit_source(source);
-        assert!(result.is_ok() || result.unwrap_err().contains("parse"));
+        assert_parses(source);
     }
 
     #[test]
@@ -129,8 +156,7 @@ impl Contract {
 }
 "#;
 
-        let result = audit_source(source);
-        assert!(result.is_ok(), "Should parse let-else syntax");
+        assert_parses(source);
     }
 
     #[test]
@@ -160,6 +186,18 @@ impl Contract {
         let result = audit_source(source);
         // Macros expand before parsing, should work
         assert!(result.is_ok() || result.unwrap_err().contains("macro"));
+    }
+
+    #[test]
+    fn test_malformed_control_is_skipped_with_location() {
+        // Control: a deliberately malformed file must be reported as skipped
+        // with a line, so the valid-fixture assertions above are meaningful.
+        let json = audit_source_json("pub fn {{{{{");
+        assert!(
+            json.contains("\"skipped\":[{\"file\":"),
+            "malformed source not listed as skipped: {json}"
+        );
+        assert!(json.contains("\"line\":"), "skipped record lacks a location: {json}");
     }
 
     #[test]
