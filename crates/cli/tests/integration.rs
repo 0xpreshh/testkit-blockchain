@@ -319,6 +319,38 @@ fn limits_reports_an_actionable_error_for_an_unknown_function() {
 }
 
 #[test]
+fn limits_dry_run_json_outputs_structured_preview_without_measurements() {
+    let iso = isolated_dir("limits-dry-run-json").expect("isolated temp dir");
+    let wasm = build_isolated_vault_wasm(&iso);
+    let output = run_cli(&[
+        "limits",
+        "--contract",
+        wasm.to_str().unwrap(),
+        "--fn",
+        fixtures::LIMITS_FUNCTION,
+        "--ramp",
+        fixtures::LIMITS_RAMP_PARAMETER,
+        "--start",
+        "3",
+        "--dry-run",
+        "--json",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}\nstdout: {stdout}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("dry-run --json should be valid JSON");
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(parsed["function"], fixtures::LIMITS_FUNCTION);
+    assert_eq!(parsed["ramp"], fixtures::LIMITS_RAMP_PARAMETER);
+    assert_eq!(parsed["ramp_value"], 3);
+    assert!(parsed.get("instructions").is_none());
+    assert!(parsed.get("memory_bytes").is_none());
+    assert!(parsed.get("measurements").is_none());
+    assert!(parsed["arguments"].is_array());
+}
+
+#[test]
 fn isolated_temp_dir_is_created_used_and_cleaned_up() {
     let wasm_path;
     {
