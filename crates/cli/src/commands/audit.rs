@@ -236,6 +236,12 @@ impl PathFilter {
                         .filter(|segment| !segment.is_empty() && *segment != ".")
                         .map(str::to_string)
                         .collect();
+                    if segments.is_empty() {
+                        return Err(format!(
+                            "{flag} {} normalizes to no path components; pass a glob such as `target` or `src/generated/**`",
+                            super::quote(glob)
+                        ));
+                    }
                     // No `/`: match the name at any depth.
                     if segments.len() == 1 && segments[0] != "**" {
                         segments.insert(0, "**".to_string());
@@ -472,6 +478,14 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
                 super::quote(args.path.display())
             ))
         })?;
+        // An explicitly named file must be Rust source: the directory walk
+        // would skip it and report a clean audit of zero files.
+        if args.path.is_file() && args.path.extension().is_none_or(|ext| ext != "rs") {
+            return Err(CliError(format!(
+                "{} is not a Rust source file; pass a .rs file, a directory to scan, or `-` for stdin",
+                super::quote(args.path.display())
+            )));
+        }
         let collection = collect_sources(&args.path, &filter)?;
         for (path, reason) in &collection.skipped {
             out.detail(format!("skipping {} ({reason})", path.display()));
@@ -482,6 +496,16 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         }
         // A pattern typo would otherwise "pass" with no findings, like a
         // typo'd PATH, so filtering out every .rs file is an error.
+        let pruned = collection
+            .skipped
+            .iter()
+            .any(|(_, reason)| *reason == "--exclude");
+        if collection.files.is_empty() && pruned && collection.filtered_out == 0 {
+            return Err(CliError(format!(
+                "every directory under {} was pruned by --exclude, so no .rs file was left to audit; check the exclude patterns",
+                super::quote(args.path.display())
+            )));
+        }
         if collection.files.is_empty() && collection.filtered_out > 0 {
             return Err(CliError(format!(
                 "no .rs file under {} matches --include/--exclude ({} filtered out); \
@@ -506,6 +530,11 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
     // reported above and the run goes on. With --strict the run is invalid
     // input, because a clean result would hide a file nobody checked.
     if args.strict && !skipped.is_empty() {
+        if args.json {
+            // The document still lists each skipped file with its position;
+            // only the exit status makes the run invalid input.
+            println!("{}", render_json(&findings, &skipped, &rules));
+        }
         let files: Vec<&str> = skipped.iter().map(|skip| skip.file.as_str()).collect();
         return Err(CliError(format!(
             "{} file(s) failed to parse and were not audited (--strict): {}",
@@ -2118,6 +2147,22 @@ mod tests {
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].file, "lib-\u{fffd}.rs");
+    }
+
+    #[test]
+    fn globs_that_normalize_to_no_path_components_are_rejected() {
+        for glob in [".", "./", "./.", "/.", "././"] {
+            let err = PathFilter::new(&[], &[glob.to_string()])
+                .err()
+                .unwrap_or_else(|| panic!("{glob:?} should be rejected"));
+            assert!(err.contains("--exclude"), "{err}");
+            assert!(err.contains("normalizes to no path components"), "{err}");
+        }
+        let err = PathFilter::new(&[".".to_string()], &[])
+            .err()
+            .expect("dot include is rejected");
+        assert!(err.contains("--include"), "{err}");
+        assert!(PathFilter::new(&["./src/**".to_string()], &["target".to_string()]).is_ok());
     }
 
     #[test]
