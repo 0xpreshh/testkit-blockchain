@@ -667,3 +667,200 @@ fn dry_run_json_reports_bool_override_and_vector_length_without_measurements() {
     assert_eq!(args_arr[1]["source"], "ramp");
     assert_eq!(args_arr[1]["vector_length"], 4);
 }
+
+/// Every index a ladder search probes, in order, for a probe that fails at
+/// and above `fail_from` (never, when `None`).
+fn ladder_probes(
+    ceiling: u32,
+    jobs: usize,
+    fail_from: Option<u32>,
+) -> (Search<LadderBounds>, Vec<u32>) {
+    let mut seen = Vec::new();
+    let result = find_ladder_bounds(jobs, ceiling, |values: &[u32]| {
+        seen.extend_from_slice(values);
+        Ok(Some(
+            values
+                .iter()
+                .map(|v| fail_from.is_none_or(|limit| *v < limit))
+                .collect(),
+        ))
+    })
+    .unwrap();
+    (result, seen)
+}
+
+fn assert_no_duplicates(seen: &[u32]) {
+    let mut sorted = seen.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), seen.len(), "duplicate probe in {seen:?}");
+}
+
+// #600: a cap between powers of two is itself probed before the search is
+// reported as capped.
+#[test]
+fn ladder_probes_a_cap_between_powers_of_two() {
+    for jobs in [1, 3] {
+        let (result, seen) = ladder_probes(10, jobs, None);
+        assert_eq!(result, Search::Done((Some(10), None)), "jobs {jobs}");
+        assert_eq!(seen, vec![0, 1, 2, 4, 8, 10], "jobs {jobs}");
+
+        let (result, seen) = ladder_probes(10, jobs, Some(10));
+        assert_eq!(result, Search::Done((Some(8), Some(10))), "jobs {jobs}");
+        assert_eq!(seen.last(), Some(&10), "jobs {jobs}");
+        assert_no_duplicates(&seen);
+    }
+}
+
+// #600: zero, power-of-two and descending plans end without a repeated
+// terminal probe.
+#[test]
+fn ladder_terminal_probe_is_never_duplicated() {
+    let (result, seen) = ladder_probes(0, 2, None);
+    assert_eq!(result, Search::Done((Some(0), None)));
+    assert_eq!(seen, vec![0]);
+
+    let (result, seen) = ladder_probes(8, 2, None);
+    assert_eq!(result, Search::Done((Some(8), None)));
+    assert_eq!(seen, vec![0, 1, 2, 4, 8]);
+
+    // 100, 90, ..., 0: index 10 is the last reachable value, 0.
+    let (plan, ceiling) = ramp_plan(100, -10, Some(0), &ScSpecTypeDef::U32).unwrap();
+    assert_eq!(ceiling, 10);
+    let (result, seen) = ladder_probes(ceiling, 1, None);
+    assert_eq!(result, Search::Done((Some(10), None)));
+    assert_eq!(seen, vec![0, 1, 2, 4, 8, 10]);
+    assert_no_duplicates(&seen);
+    assert_eq!(plan.value_at(10), 0);
+}
+
+/// Ladder + refinement + sampling for a probe that succeeds up to
+/// `threshold`, the way `run` chains them. Returns the boundary, the
+/// sampled anomaly and every sampling batch.
+fn search_and_sample(
+    threshold: u32,
+    ceiling: u32,
+    jobs: usize,
+    probe: impl Fn(u32) -> bool,
+) -> (u32, Option<u32>, Vec<Vec<u32>>) {
+    let mut batch = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
+        Ok(Some(values.iter().map(|v| probe(*v)).collect()))
+    };
+    let Search::Done((Some(lo), Some(hi))) = find_ladder_bounds(jobs, ceiling, &mut batch).unwrap()
+    else {
+        panic!("expected a bracket around {threshold}");
+    };
+    let Search::Done(best) = refine_boundary(lo, hi, jobs, &mut batch).unwrap() else {
+        panic!("refinement cancelled");
+    };
+    let mut batches = Vec::new();
+    let anomaly = sample_monotonicity(best + 1, hi, 3, jobs, |values: &[u32]| {
+        batches.push(values.to_vec());
+        Ok(Some(values.iter().map(|v| probe(*v)).collect()))
+    })
+    .unwrap();
+    (best, anomaly, batches)
+}
+
+// #601: failures above a clean threshold are expected, not anomalous.
+#[test]
+fn clean_threshold_yields_no_monotonicity_warning() {
+    for jobs in [1, 2, 4] {
+        let (best, anomaly, _) = search_and_sample(5, 8, jobs, |v| v <= 5);
+        assert_eq!(best, 5, "jobs {jobs}");
+        assert_eq!(anomaly, None, "jobs {jobs}");
+    }
+    // Samples sit strictly above the confirmed failure (6) and below 8.
+    assert_eq!(
+        sample_monotonicity(6, 8, 3, 1, |values: &[u32]| {
+            assert_eq!(values, &[7]);
+            Ok(Some(vec![false]))
+        })
+        .unwrap(),
+        None
+    );
+}
+
+// #601: a success sampled above a confirmed failing index is reported.
+#[test]
+fn success_above_confirmed_failure_is_reported() {
+    for jobs in [1, 2] {
+        let anomaly = sample_monotonicity(6, 20, 3, jobs, |values: &[u32]| {
+            Ok(Some(values.iter().map(|v| *v == 13).collect()))
+        })
+        .unwrap();
+        assert_eq!(anomaly, Some(13), "jobs {jobs}");
+    }
+}
+
+// #602: sampling never runs more probes at once than --jobs, and the job
+// count does not change which points are sampled or the conclusion.
+#[test]
+fn sampling_honors_the_jobs_cap() {
+    let mut conclusions = Vec::new();
+    for jobs in [1, 2] {
+        let mut batches: Vec<Vec<u32>> = Vec::new();
+        let anomaly = sample_monotonicity(0, 16, 3, jobs, |values: &[u32]| {
+            batches.push(values.to_vec());
+            Ok(Some(values.iter().map(|_| false).collect()))
+        })
+        .unwrap();
+        let widest = batches.iter().map(Vec::len).max().unwrap();
+        assert_eq!(widest, jobs, "jobs {jobs}");
+        assert_eq!(batches.concat(), vec![4, 8, 12], "jobs {jobs}");
+        conclusions.push(anomaly);
+    }
+    assert_eq!(conclusions, vec![None, None]);
+}
+
+// #603: the revalidation warning names the value and stays off the JSON
+// stream, which parses as exactly one document in every verbosity.
+#[test]
+fn revalidation_warning_stays_off_the_json_stream() {
+    use crate::commands::output::Verbosity;
+
+    let warning = revalidation_warning("amount", 42);
+    assert!(warning.contains("amount = 42"), "{warning}");
+
+    let args = LimitsArgs {
+        json: true,
+        ..fixture_args()
+    };
+    let cost = Measured {
+        instructions: Spread::of(vec![100]),
+        memory_bytes: Spread::of(vec![200]),
+    };
+    let stdout = render_json(
+        &args,
+        42,
+        &cost,
+        Some(43),
+        Some("contract_rejected"),
+        100,
+        None,
+    );
+    let mut stream = serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>();
+    assert_eq!(stream.next().unwrap().unwrap()["last_successful"], 42);
+    assert!(
+        stream.next().is_none(),
+        "stdout must hold one JSON document"
+    );
+    assert!(!stdout.contains("warning"));
+
+    // The warning goes to the diagnostic stream in normal and verbose modes
+    // and is silenced only by --quiet; stdout keeps just the document.
+    for verbosity in [Verbosity::Normal, Verbosity::Verbose, Verbosity::Quiet] {
+        let out = Output {
+            verbosity,
+            color: false,
+        };
+        let mut stderr = Vec::new();
+        out.warn_to(&mut stderr, &warning);
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(
+            stderr.contains("amount = 42"),
+            verbosity != Verbosity::Quiet,
+            "{verbosity:?}"
+        );
+    }
+}
