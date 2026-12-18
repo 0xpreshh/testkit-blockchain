@@ -1014,3 +1014,33 @@ fn completions_exit_with_a_usage_error_when_the_shell_is_unsupported() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
+
+// ---- #637: parsed and parse-failed file counts ----------------------------
+
+#[test]
+fn audit_json_counts_parsed_and_unparsed_files_without_excluded_ones() {
+    let iso = isolated_dir("audit_file_counts").expect("temp dir");
+    for (path, body) in [
+        ("src/a.rs", "pub fn a() {}\n"),
+        ("src/b.rs", "pub fn b() {}\n"),
+        ("src/broken.rs", "pub fn broken( {\n"),
+        ("skip/c.rs", "pub fn c() {}\n"),
+    ] {
+        let file = iso.path.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, body).unwrap();
+    }
+    let (output, json) = audit_tree_json(&iso, &["--exclude", "skip"]);
+    assert!(output.status.success(), "{json}");
+    assert!(
+        json.contains("\"parsed_file_count\":2,\"parse_failed_file_count\":1,"),
+        "{json}"
+    );
+
+    let output = run_cli_with_stdin(&["audit", "-", "--json"], "pub fn a() {}\n");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        stdout.contains("\"parsed_file_count\":1,\"parse_failed_file_count\":0,"),
+        "{stdout}"
+    );
+}
