@@ -330,10 +330,17 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         ramp_plan(args.start, args.step, args.stop, &function.inputs[ramp_index].type_)?;
     let preview = build_args(&env, &function, ramp_index, &bool_defaults, plan.start)?;
     if args.dry_run {
-        println!(
-            "probe {}={} generated arguments: {preview:?}",
-            args.ramp, plan.start
-        );
+        if args.json {
+            println!(
+                "{}",
+                render_dry_run_json(&args, &function, ramp_index, &bool_defaults, plan, &preview)
+            );
+        } else {
+            println!(
+                "probe {}={} generated arguments: {preview:?}",
+                args.ramp, plan.start
+            );
+        }
         return Ok(());
     }
     drop(env);
@@ -351,7 +358,7 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     // Names the current search phase (ladder / refinement / verification)
     // for verbose diagnostics.
     let phase = Cell::new("ladder");
-    let phase_interval = Cell::new(String::new());
+    let phase_interval = std::cell::RefCell::new(String::new());
 
     // Runs one batch of probes concurrently, then logs them in ramp order.
     // Returns `None` when the run is cancelled before the batch starts.
@@ -381,7 +388,7 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
             out.detail(format!(
                 "phase={}{} probe {}={value}: {}",
                 phase.get(),
-                phase_interval.get(),
+                phase_interval.borrow(),
                 args.ramp,
                 result.outcome.label()
             ));
@@ -421,11 +428,11 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
 
     // Find a failing upper bound by doubling. A Vec ramp stops at its item cap.
     phase.set("ladder");
-    phase_interval.set(format!(
+    *phase_interval.borrow_mut() = format!(
         " [{}..={}]",
         plan.value_at(if ENABLE_ZERO_PROBE { 0 } else { 1 }),
         plan.value_at(ceiling_index)
-    ));
+    );
     let (ladder_ok, ladder_failed) =
         match find_ladder_bounds(args.jobs, ceiling_index, &mut probe_batch)? {
             Search::Done(bounds) => bounds,
@@ -439,13 +446,15 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     }
 
     let Some(last_ok) = ladder_ok else {
-        let first = plan.value_at(if ENABLE_ZERO_PROBE { 0 } else { 1 });
-        return Err(CliError(format!(
-            "{} failed even at the smallest ramp value ({first}) for parameter {}; check that \
-             the function succeeds with default arguments (run with --verbose to see each probe), \
-             or pass --start with a value it accepts",
-            quote(&args.function),
-            quote(&args.ramp)
+        let first_index = if ENABLE_ZERO_PROBE { 0 } else { 1 };
+        let first = plan.value_at(first_index);
+        let first_outcome = failure_kinds.get(&first_index);
+        return Err(CliError(format_first_probe_failure(
+            &args.function,
+            &args.ramp,
+            plan,
+            first,
+            first_outcome,
         )));
     };
 
@@ -454,11 +463,11 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     let mut best = last_ok;
     if let Some(hi_start) = ladder_failed {
         phase.set("refinement");
-        phase_interval.set(format!(
+        *phase_interval.borrow_mut() = format!(
             " [{}..={}]",
             plan.value_at(last_ok),
             plan.value_at(hi_start)
-        ));
+        );
         best = match refine_boundary(last_ok, hi_start, args.jobs, &mut probe_batch)? {
             Search::Done(boundary) => boundary,
             Search::Cancelled { last_ok } => {
@@ -469,11 +478,11 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         // Monotonicity sampling (issue #186) after refinement
         if !CANCELLED.load(Ordering::Relaxed) {
             phase.set("verification");
-            phase_interval.set(format!(
+            *phase_interval.borrow_mut() = format!(
                 " [{}..={}]",
                 plan.value_at(best),
                 plan.value_at(hi_start)
-            ));
+            );
             if !sample_monotonicity(best, hi_start, 3, &mut probe_batch)? {
                 eprintln!(
                     "warning: potential non-monotonic behavior detected: {} failed between known-success {} and known-failure {}",
@@ -1076,13 +1085,150 @@ where
     Ok(results.iter().all(|&ok| ok))
 }
 
+/// Formats the diagnostic when the very first probe in a search fails.
+///
+/// Reports the actual starting value, search direction (ascending or
+/// descending), and observed failure classification without assuming
+/// ascending input.
+fn format_first_probe_failure(
+    function: &str,
+    ramp: &str,
+    plan: RampPlan,
+    first_value: i64,
+    outcome: Option<&ProbeExit>,
+) -> String {
+    let direction = if plan.step < 0 {
+        "descending"
+    } else {
+        "ascending"
+    };
+    let cause = match outcome {
+        Some(ProbeExit::ContractRejected) => {
+            " (cause: contract rejected the call [contract_rejected])".to_string()
+        }
+        Some(ProbeExit::HostAborted) => {
+            " (cause: host aborted during invocation [host_aborted])".to_string()
+        }
+        Some(other) => format!(" (cause: {})", other.label()),
+        None => String::new(),
+    };
+    let advice = if plan.step < 0 {
+        "check that the function accepts this starting value (run with --verbose to see each \
+         probe), or pass a different --start / --step"
+    } else {
+        "check that the function succeeds with default arguments (run with --verbose to see each \
+         probe), or pass --start with a value it accepts"
+    };
+    format!(
+        "{} failed at the starting {direction} ramp value ({first_value}) for parameter {}{cause}; \
+         {advice}",
+        quote(function),
+        quote(ramp)
+    )
+}
+
+/// Renders structured JSON output for `--dry-run --json` without launching
+/// any probe process or emitting fictitious resource measurements.
+fn render_dry_run_json(
+    args: &LimitsArgs,
+    function: &ScSpecFunctionV0,
+    ramp_index: usize,
+    bool_defaults: &BTreeMap<String, bool>,
+    plan: RampPlan,
+    preview: &soroban_sdk::Vec<Val>,
+) -> String {
+    let direction = if plan.step < 0 {
+        "descending"
+    } else {
+        "ascending"
+    };
+    let generated_items =
+        matches!(function.inputs[ramp_index].type_, ScSpecTypeDef::Vec(_)).then_some(plan.start);
+    let arguments: Vec<serde_json::Value> = function
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, input)| {
+            let name = input.name.to_utf8_string_lossy();
+            let value = preview
+                .get(idx as u32)
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_default();
+            let source = if idx == ramp_index {
+                "ramp"
+            } else if bool_defaults.contains_key(&name) {
+                "bool_default"
+            } else {
+                "default"
+            };
+            let mut obj = serde_json::json!({
+                "name": name,
+                "type": format!("{:?}", input.type_),
+                "value": value,
+                "source": source,
+            });
+            if let Some(&b) = bool_defaults.get(&name) {
+                obj["bool_override"] = serde_json::json!(b);
+            }
+            if idx == ramp_index && matches!(input.type_, ScSpecTypeDef::Vec(_)) {
+                obj["vector_length"] = serde_json::json!(plan.start);
+            }
+            obj
+        })
+        .collect();
+
+    serde_json::json!({
+        "schema_version": LIMITS_JSON_SCHEMA_VERSION,
+        "dry_run": true,
+        "contract": args.contract.display().to_string(),
+        "function": args.function,
+        "ramp": args.ramp,
+        "ramp_value": plan.start,
+        "step": plan.step,
+        "direction": direction,
+        "generated_items": generated_items,
+        "arguments": arguments,
+    })
+    .to_string()
+}
+
+/// Renders structured JSON output when a search is interrupted after at least
+/// one successful probe, leaving resource measurements explicitly null and
+/// marking the result as partial / unproven.
+fn render_interrupted_json(args: &LimitsArgs, last_ok: i64) -> String {
+    serde_json::json!({
+        "schema_version": LIMITS_JSON_SCHEMA_VERSION,
+        "interrupted": true,
+        "partial": true,
+        "contract": args.contract.display().to_string(),
+        "function": args.function,
+        "ramp": args.ramp,
+        "last_successful": last_ok,
+        "instructions": serde_json::Value::Null,
+        "memory_bytes": serde_json::Value::Null,
+        "measurements": serde_json::Value::Null,
+        "boundary": {
+            "kind": "interrupted",
+            "proven": false,
+        },
+    })
+    .to_string()
+}
+
 /// A cancelled run reports its last successful probe without claiming
 /// a proven maximum or attempting a fresh WASM invocation.
 fn report_interrupted(args: &LimitsArgs, last_ok: Option<i64>) -> Result<(), CliError> {
     match last_ok {
         Some(value) => {
-            println!("interrupted; last successful {} for {:?}: {value} (partial result, not a proven maximum)", args.ramp, args.function);
-            println!("  resource measurements unavailable after cancellation");
+            if args.json {
+                println!("{}", render_interrupted_json(args, value));
+            } else {
+                println!(
+                    "interrupted; last successful {} for {:?}: {value} (partial result, not a proven maximum)",
+                    args.ramp, args.function
+                );
+                println!("  resource measurements unavailable after cancellation");
+            }
             Ok(())
         }
         None => Err(CliError(format!(
@@ -1105,12 +1251,10 @@ pub fn run_probe(args: ProbeArgs) -> Result<bool, CliError> {
     let (contract_id, env, function, ramp_index) =
         load(&args.contract, &args.function, &args.ramp, args.auth_mode)?;
     validate_bool_defaults(&function, &bool_defaults)?;
- fix/limits-probe-measurement-608-609-610-611
     let mut budget = env.cost_estimate().budget();
     budget.reset_default();
 
     validate_probe_value(&function.inputs[ramp_index].type_, args.value)?;
- main
     let args_vec = build_args(&env, &function, ramp_index, &bool_defaults, args.value)?;
     let func = Symbol::new(&env, &args.function);
     let accepted = invoke_succeeds(&env, &contract_id, &func, args_vec);
