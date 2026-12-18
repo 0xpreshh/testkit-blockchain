@@ -288,3 +288,13 @@ fn usage_errors_also_start_with_the_error_prefix() {
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn audit_of_a_path_with_a_newline_reports_it_on_one_line() {
+    let output = run(&["audit", "does/not\nexist.rs"]);
+    let message = assert_cli_error_with_code(&output, 2);
+    assert!(
+        message.starts_with("cannot audit `does/not\\nexist.rs`: "),
+        "{message}"
+    );
+}
