@@ -91,6 +91,11 @@ pub struct AuditArgs {
     /// source files and works in an empty directory
     #[arg(long = "list-rules", verbatim_doc_comment)]
     list_rules: bool,
+    /// List the .rs files the audit would read, one root-relative path
+    /// per line, then exit. Applies --include and --exclude. Reads no
+    /// source and reports no findings. Needs a directory PATH, not stdin
+    #[arg(long = "list-files", verbatim_doc_comment)]
+    list_files: bool,
 }
 
 /// The audit rules, by the ID each finding reports.
@@ -436,6 +441,13 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
                 .to_string(),
         );
     }
+    if args.list_files && args.path == Path::new("-") {
+        usage_error(
+            "--list-files lists the files under a directory PATH; it cannot be used \
+             with stdin (`-`)"
+                .to_string(),
+        );
+    }
     let rules =
         selected_rules(&args.rules, &args.exclude_rules).unwrap_or_else(|msg| usage_error(msg));
     // Opt-in rules are outside Rule::ALL, so naming one makes the length
@@ -479,11 +491,6 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         for (path, reason) in &collection.skipped {
             out.detail(format!("skipping {} ({reason})", path.display()));
         }
-        for (path, display) in &collection.files {
-            out.detail(format!("scanning {}", path.display()));
-            audit_file(path, display, &rules, &mut findings, &mut skipped)?;
-            examined += 1;
-        }
         // A pattern typo would otherwise "pass" with no findings, like a
         // typo'd PATH, so filtering out every .rs file is an error.
         if collection.files.is_empty() && collection.filtered_out > 0 {
@@ -493,6 +500,18 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
                 super::quote(args.path.display()),
                 collection.filtered_out
             )));
+        }
+        if args.list_files {
+            // Lists what the audit would read, without parsing any of it.
+            for (_, display) in &collection.files {
+                println!("{display}");
+            }
+            return Ok(AuditStatus::Pass);
+        }
+        for (path, display) in &collection.files {
+            out.detail(format!("scanning {}", path.display()));
+            audit_file(path, display, &rules, &mut findings, &mut skipped)?;
+            examined += 1;
         }
     }
 
