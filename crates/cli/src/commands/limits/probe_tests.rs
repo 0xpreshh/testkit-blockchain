@@ -300,7 +300,6 @@ fn verbose_diagnostics_are_bounded() {
     assert!(stderr.contains("child stderr truncated at 8192 bytes"));
 }
 
- fix/limits-probe-measurement-608-609-610-611
 // --- #608: zero-length Vec ramps must not generate a throwaway element ---
 
 fn vec_of(element: ScSpecTypeDef) -> ScSpecTypeDef {
@@ -428,6 +427,7 @@ fn successful_measurements_return_the_checked_resource_response() {
     )
     .unwrap();
     assert_eq!((instructions, memory_bytes), (11, 22));
+}
 
 #[test]
 fn probe_values_are_checked_against_public_search_bounds() {
@@ -484,12 +484,10 @@ fn later_speculative_errors_do_not_replace_a_known_rejection() {
     )
     .unwrap_err();
     assert!(err.0.contains("timed out"), "{err}");
- main
 }
 
 #[cfg(unix)]
 #[test]
- fix/limits-probe-measurement-608-609-610-611
 fn malformed_measure_response_is_a_controlled_error() {
     let temp = ProbeScratch::create().unwrap();
     let executable = executable_script(temp.path(), "measure-bad", "echo oops");
@@ -504,7 +502,10 @@ fn malformed_measure_response_is_a_controlled_error() {
     )
     .expect_err("malformed response is refused");
     assert!(err.0.contains("measurement response"), "{err}");
+}
 
+#[cfg(unix)]
+#[test]
 fn concurrent_probes_use_independent_scratch_directories() {
     let host = ProbeScratch::create().unwrap();
     let a = executable_script(
@@ -525,5 +526,144 @@ fn concurrent_probes_use_independent_scratch_directories() {
     for result in results {
         assert_eq!(result.unwrap().outcome, ProbeExit::Success);
     }
- main
+}
+
+// --- #606 & #607: first-probe failure message direction and cause ---
+
+#[test]
+fn descending_first_failure_reports_actual_start_and_direction() {
+    let plan = RampPlan { start: 10, step: -2 };
+    let msg = format_first_probe_failure(
+        "transfer_batch",
+        "count",
+        plan,
+        10,
+        Some(&ProbeExit::ContractRejected),
+    );
+    assert!(msg.contains("descending"), "{msg}");
+    assert!(msg.contains("(10)"), "{msg}");
+    assert!(msg.contains("count"), "{msg}");
+    assert!(!msg.contains("smallest"), "{msg}");
+}
+
+#[test]
+fn ascending_zero_start_failure_retains_actionable_advice() {
+    let plan = RampPlan { start: 0, step: 1 };
+    let msg = format_first_probe_failure(
+        "transfer_batch",
+        "count",
+        plan,
+        0,
+        Some(&ProbeExit::ContractRejected),
+    );
+    assert!(msg.contains("ascending"), "{msg}");
+    assert!(msg.contains("(0)"), "{msg}");
+    assert!(msg.contains("--start"), "{msg}");
+    assert!(msg.contains("--verbose"), "{msg}");
+}
+
+#[test]
+fn first_probe_failure_distinguishes_contract_rejection_and_host_abort() {
+    let plan = RampPlan { start: 0, step: 1 };
+    let rejected = format_first_probe_failure(
+        "work",
+        "n",
+        plan,
+        0,
+        Some(&ProbeExit::ContractRejected),
+    );
+    let aborted = format_first_probe_failure(
+        "work",
+        "n",
+        plan,
+        0,
+        Some(&ProbeExit::HostAborted),
+    );
+    assert_ne!(rejected, aborted);
+    assert!(rejected.contains("contract_rejected"), "{rejected}");
+    assert!(aborted.contains("host_aborted"), "{aborted}");
+}
+
+// --- #604: structured partial JSON on interrupted search ---
+
+#[test]
+fn interrupted_json_emits_partial_result_with_null_measurements() {
+    let mut args = fixture_args();
+    args.json = true;
+    let raw = render_interrupted_json(&args, 12);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    assert_eq!(parsed["interrupted"], true);
+    assert_eq!(parsed["partial"], true);
+    assert_eq!(parsed["last_successful"], 12);
+    assert!(parsed["instructions"].is_null());
+    assert!(parsed["memory_bytes"].is_null());
+    assert!(parsed["measurements"].is_null());
+    assert_eq!(parsed["boundary"]["kind"], "interrupted");
+    assert_eq!(parsed["boundary"]["proven"], false);
+
+    // Cancellation before any success still exits unsuccessfully.
+    let err = report_interrupted(&args, None).unwrap_err();
+    assert!(err.0.contains("before any successful probe"), "{err}");
+}
+
+// --- #605: structured JSON output during dry run ---
+
+#[test]
+fn dry_run_json_reports_bool_override_and_vector_length_without_measurements() {
+    use soroban_sdk::xdr::{ScSpecFunctionInputV0, ScSpecTypeDef, ScSpecTypeVec};
+
+    let mut args = fixture_args();
+    args.json = true;
+    args.dry_run = true;
+    args.function = "batch".to_string();
+    args.ramp = "items".to_string();
+
+    let func = ScSpecFunctionV0 {
+        doc: Default::default(),
+        name: "batch".try_into().unwrap(),
+        inputs: vec![
+            ScSpecFunctionInputV0 {
+                doc: Default::default(),
+                name: "flag".try_into().unwrap(),
+                type_: ScSpecTypeDef::Bool,
+            },
+            ScSpecFunctionInputV0 {
+                doc: Default::default(),
+                name: "items".try_into().unwrap(),
+                type_: ScSpecTypeDef::Vec(Box::new(ScSpecTypeVec {
+                    element_type: Box::new(ScSpecTypeDef::U32),
+                })),
+            },
+        ]
+        .try_into()
+        .unwrap(),
+        outputs: Default::default(),
+    };
+
+    let mut bool_defaults = BTreeMap::new();
+    bool_defaults.insert("flag".to_string(), true);
+
+    let env = soroban_sdk::Env::default();
+    let plan = RampPlan { start: 4, step: 1 };
+    let preview = build_args(&env, &func, 1, &bool_defaults, plan.start).unwrap();
+    let raw = render_dry_run_json(&args, &func, 1, &bool_defaults, plan, &preview);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(parsed["function"], "batch");
+    assert_eq!(parsed["ramp"], "items");
+    assert_eq!(parsed["ramp_value"], 4);
+    assert_eq!(parsed["generated_items"], 4);
+    assert!(parsed.get("instructions").is_none());
+    assert!(parsed.get("memory_bytes").is_none());
+    assert!(parsed.get("measurements").is_none());
+
+    let args_arr = parsed["arguments"].as_array().unwrap();
+    assert_eq!(args_arr.len(), 2);
+    assert_eq!(args_arr[0]["name"], "flag");
+    assert_eq!(args_arr[0]["source"], "bool_default");
+    assert_eq!(args_arr[0]["bool_override"], true);
+    assert_eq!(args_arr[1]["name"], "items");
+    assert_eq!(args_arr[1]["source"], "ramp");
+    assert_eq!(args_arr[1]["vector_length"], 4);
 }
