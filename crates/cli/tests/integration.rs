@@ -1044,3 +1044,33 @@ fn audit_json_counts_parsed_and_unparsed_files_without_excluded_ones() {
         "{stdout}"
     );
 }
+
+// ---- #635: preview the audited file set with --list-files -----------------
+
+#[test]
+fn audit_list_files_prints_matching_root_relative_rs_paths_without_findings() {
+    let iso = audit_tree("audit_list_files");
+    let root = iso.path.to_str().unwrap().to_string();
+    let output = run_cli(&[
+        "audit",
+        root.as_str(),
+        "--list-files",
+        "--exclude",
+        "vendor/**",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{stdout}");
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        vec!["src/broken.rs", "src/generated/bindings.rs", "src/lib.rs"]
+    );
+}
+
+#[test]
+fn audit_list_files_rejects_stdin_with_a_usage_error() {
+    let output = run_cli_with_stdin(&["audit", "-", "--list-files"], "pub fn a() {}\n");
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--list-files"), "{stderr}");
+    assert!(output.stdout.is_empty(), "{stderr}");
+}
