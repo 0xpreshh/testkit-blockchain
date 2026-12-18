@@ -446,6 +446,8 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         PathFilter::new(&args.include, &args.exclude).unwrap_or_else(|msg| usage_error(msg));
     let mut findings = Vec::new();
     let mut skipped = Vec::new();
+    // Inputs read, parsed or not; the JSON and text summaries split them.
+    let mut examined = 0usize;
 
     if args.path == Path::new("-") {
         if filter.is_active() {
@@ -461,6 +463,7 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
             .map_err(|err| CliError(format!("failed to read stdin: {err}")))?;
         let display = args.stdin_name.as_deref().unwrap_or("<stdin>");
         audit_source(&src, display, &rules, &mut findings, &mut skipped);
+        examined += 1;
     } else {
         // WalkDir yields a missing root as an Err entry, which the
         // filter_map below would drop, so a typo'd PATH would otherwise
@@ -479,6 +482,7 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         for (path, display) in &collection.files {
             out.detail(format!("scanning {}", path.display()));
             audit_file(path, display, &rules, &mut findings, &mut skipped)?;
+            examined += 1;
         }
         // A pattern typo would otherwise "pass" with no findings, like a
         // typo'd PATH, so filtering out every .rs file is an error.
@@ -528,10 +532,14 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
         out.note(format!("audit: running only {}", ids.join(", ")));
     }
 
+    // Every input read was either parsed and audited, or recorded as skipped.
+    let parsed = examined - skipped.len();
     if args.json {
-        println!("{}", render_json(&findings, &skipped, &rules));
+        println!("{}", render_json(&findings, &skipped, parsed, &rules));
     } else if findings.is_empty() {
-        out.note(format!("audit: no findings.{skipped_note} {DISCLAIMER}"));
+        out.note(format!(
+            "audit: no findings in {parsed} parsed file(s).{skipped_note} {DISCLAIMER}"
+        ));
     } else {
         for finding in &findings {
             let column = finding.column.map(|c| format!(":{c}")).unwrap_or_default();
@@ -541,7 +549,7 @@ pub fn run(args: AuditArgs, out: Output) -> Result<AuditStatus, CliError> {
             );
         }
         out.note(format!(
-            "\n{} finding(s).{skipped_note} {DISCLAIMER}",
+            "\n{} finding(s) in {parsed} parsed file(s).{skipped_note} {DISCLAIMER}",
             findings.len()
         ));
     }
@@ -631,13 +639,20 @@ fn collect_sources(root: &Path, filter: &PathFilter) -> Result<Collection, CliEr
 /// [`AUDIT_JSON_SCHEMA_VERSION`]:
 ///
 /// ```json
-/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"column":null,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
+/// {"schema_version":1,"disclaimer":"...","rules":["missing-require-auth","unchecked-i128-arithmetic","missing-ttl-bump"],"skipped":[{"file":"src/gen.rs","line":3,"column":5,"message":"..."}],"parsed_file_count":1,"parse_failed_file_count":1,"finding_count":1,"findings":[{"file":"src/lib.rs","line":7,"column":null,"severity":"warning","rule":"missing-require-auth","message":"..."}]}
 /// ```
 ///
 /// `rules` lists the rules that ran (see `--rule`/`--exclude-rule`) and
-/// `skipped` the files that could not be parsed (#144); both were added
-/// without a version bump because new fields are not breaking.
-fn render_json(findings: &[Finding], skipped: &[Skipped], rules: &[Rule]) -> String {
+/// `skipped` the files that could not be parsed (#144); `parsed_file_count`
+/// and `parse_failed_file_count` count the files read, by outcome (#637).
+/// All were added without a version bump because new fields are not
+/// breaking.
+fn render_json(
+    findings: &[Finding],
+    skipped: &[Skipped],
+    parsed_files: usize,
+    rules: &[Rule],
+) -> String {
     let items: Vec<String> = findings
         .iter()
         .map(|finding| {
@@ -666,10 +681,11 @@ fn render_json(findings: &[Finding], skipped: &[Skipped], rules: &[Rule]) -> Str
         })
         .collect();
     format!(
-        "{{\"schema_version\":{AUDIT_JSON_SCHEMA_VERSION},\"disclaimer\":{},\"rules\":[{}],\"skipped\":[{}],\"finding_count\":{},\"findings\":[{}]}}",
+        "{{\"schema_version\":{AUDIT_JSON_SCHEMA_VERSION},\"disclaimer\":{},\"rules\":[{}],\"skipped\":[{}],\"parsed_file_count\":{parsed_files},\"parse_failed_file_count\":{},\"finding_count\":{},\"findings\":[{}]}}",
         json_string(DISCLAIMER),
         rule_ids.join(","),
         skipped_items.join(","),
+        skipped.len(),
         findings.len(),
         items.join(",")
     )
@@ -2078,7 +2094,7 @@ mod tests {
             severity: "warning",
             message: "fn pay takes Address parameter(s) [\"from\"]".to_string(),
         }];
-        let json = render_json(&findings, &[], &Rule::ALL);
+        let json = render_json(&findings, &[], 0, &Rule::ALL);
         assert!(json.starts_with("{\"schema_version\":1,"), "{json}");
         assert!(json.contains("\"finding_count\":1"), "{json}");
         assert!(json.contains("\"line\":7"), "{json}");
@@ -2088,7 +2104,7 @@ mod tests {
 
     #[test]
     fn json_document_for_no_findings_is_an_empty_list() {
-        let json = render_json(&[], &[], &Rule::ALL);
+        let json = render_json(&[], &[], 0, &Rule::ALL);
         assert!(
             json.ends_with(",\"finding_count\":0,\"findings\":[]}"),
             "{json}"
@@ -2458,6 +2474,15 @@ pub fn grow(a: Balance, b: Balance) -> Balance {
     }
 
     #[test]
+    fn json_reports_parsed_and_parse_failed_file_counts() {
+        let json = render_json(&[], &[], 2, &Rule::ALL);
+        assert!(
+            json.contains("\"parsed_file_count\":2,\"parse_failed_file_count\":0,\"finding_count\":0,"),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn only_selected_rules_run() {
         let src = "#[contractimpl]\nimpl C {\npub fn f(env: Env, who: Address, a: i128) -> i128 {\n    let v = env.storage().persistent().get(&k);\n    a + 1i128\n}\n}\n";
         assert_eq!(rules_of(src, &Rule::ALL).len(), 3);
@@ -2510,7 +2535,7 @@ pub fn grow(a: Balance, b: Balance) -> Balance {
 
     #[test]
     fn json_lists_the_rules_that_ran() {
-        let json = render_json(&[], &[], &[Rule::MissingTtlBump]);
+        let json = render_json(&[], &[], 0, &[Rule::MissingTtlBump]);
         assert!(json.contains("\"rules\":[\"missing-ttl-bump\"],"), "{json}");
     }
 
@@ -2750,7 +2775,7 @@ impl Vault {
             column: 12,
             message: "expected `)`".to_string(),
         }];
-        let json = render_json(&[], &skipped, &Rule::ALL);
+        let json = render_json(&[], &skipped, 0, &Rule::ALL);
         assert!(
             json.contains(
                 "\"skipped\":[{\"file\":\"src/gen.rs\",\"line\":3,\"column\":12,\"message\":\"expected `)`\"}],\"finding_count\":0"
@@ -3454,7 +3479,7 @@ impl Contract {
             severity: "warning",
             message: message.to_string(),
         }];
-        let value = parse_json(&render_json(&findings, &[], &Rule::ALL));
+        let value = parse_json(&render_json(&findings, &[], 0, &Rule::ALL));
         let finding = &value["findings"][0];
         assert_eq!(finding["file"].as_str(), Some(file));
         assert_eq!(finding["message"].as_str(), Some(message));
@@ -3472,7 +3497,7 @@ impl Contract {
             column: 9,
             message: message.to_string(),
         }];
-        let value = parse_json(&render_json(&[], &skipped, &Rule::ALL));
+        let value = parse_json(&render_json(&[], &skipped, 0, &Rule::ALL));
         let record = &value["skipped"][0];
         assert_eq!(record["file"].as_str(), Some(file));
         assert_eq!(record["message"].as_str(), Some(message));
@@ -3500,6 +3525,7 @@ impl Contract {
         let value = parse_json(&render_json(
             &findings,
             &skipped,
+            0,
             &[Rule::MissingTtlBump, Rule::MissingRequireAuth],
         ));
         assert_eq!(value["findings"].as_array().map(Vec::len), Some(2));
@@ -3528,7 +3554,7 @@ impl Contract {
                 message: "m".to_string(),
             },
         ];
-        let value = parse_json(&render_json(&findings, &[], &Rule::ALL));
+        let value = parse_json(&render_json(&findings, &[], 0, &Rule::ALL));
         assert_eq!(value["schema_version"].as_u64(), Some(1));
         assert_eq!(value["findings"][0]["line"].as_u64(), Some(12));
         assert_eq!(value["findings"][0]["column"].as_u64(), Some(30));
@@ -3548,7 +3574,7 @@ impl Contract {
 
     #[test]
     fn json_empty_collections_are_empty_arrays() {
-        let value = parse_json(&render_json(&[], &[], &[]));
+        let value = parse_json(&render_json(&[], &[], 0, &[]));
         assert_eq!(value["findings"].as_array().map(Vec::len), Some(0));
         assert_eq!(value["skipped"].as_array().map(Vec::len), Some(0));
         assert_eq!(value["rules"].as_array().map(Vec::len), Some(0));
