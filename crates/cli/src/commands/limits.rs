@@ -474,12 +474,18 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
                 plan.value_at(best),
                 plan.value_at(hi_start)
             ));
-            if !sample_monotonicity(best, hi_start, 3, &mut probe_batch)? {
+            // `best + 1` is the confirmed first failure; a success sampled
+            // above it is a return to success after a known failure (#601).
+            let first_failure = best + 1;
+            if let Some(success) =
+                sample_monotonicity(first_failure, hi_start, 3, args.jobs, &mut probe_batch)?
+            {
                 eprintln!(
-                    "warning: potential non-monotonic behavior detected: {} failed between known-success {} and known-failure {}",
+                    "warning: potential non-monotonic behavior detected: {} = {} succeeded above confirmed failure {} = {}",
                     args.ramp,
-                    plan.value_at(best),
-                    plan.value_at(hi_start)
+                    plan.value_at(success),
+                    args.ramp,
+                    plan.value_at(first_failure)
                 );
             }
         }
@@ -508,11 +514,8 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     budget.reset_default();
     let revalidation_args = build_args(&env, &func_spec, ramp_index, &bool_defaults, best_value)?;
     if !invoke_succeeds(&env, &contract_id, &func, revalidation_args) {
-        out.note(format!(
-            "warning: boundary revalidation failed for {} = {best_value}; this may indicate \
-             nondeterministic contract behavior. consider running limits again.",
-            args.ramp
-        ));
+        // Diagnostics go to stderr so `--json` stdout stays one document (#603).
+        out.warn(revalidation_warning(&args.ramp, best_value));
     }
     drop(env);
 
@@ -575,6 +578,14 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     );
 
     Ok(())
+}
+
+/// The warning printed when the boundary fails its recheck (#603).
+fn revalidation_warning(ramp: &str, value: i64) -> String {
+    format!(
+        "warning: boundary revalidation failed for {ramp} = {value}; this may indicate \
+         nondeterministic contract behavior. consider running limits again."
+    )
 }
 
 /// Repeated samples of one resource, summarized. The median of an even count
@@ -948,13 +959,20 @@ fn fold_probe_batch(
     Ok(Some(outcomes))
 }
 
-/// The doubling ladder value after `value`, or `None` past `ceiling`.
+/// The doubling ladder value after `value`, or `None` once `ceiling` has
+/// been reached. When doubling would overshoot a ceiling that falls between
+/// powers of two, the ceiling itself is the last rung (#600), so a capped
+/// search has always probed the final reachable index exactly once.
 fn ladder_successor(value: u32, ceiling: u32) -> Option<u32> {
-    if value == 0 {
-        Some(1).filter(|next| *next <= ceiling)
-    } else {
-        value.checked_mul(2).filter(|next| *next <= ceiling)
+    if value >= ceiling {
+        return None;
     }
+    let next = if value == 0 {
+        1
+    } else {
+        value.saturating_mul(2)
+    };
+    Some(next.min(ceiling))
 }
 
 /// Up to `jobs` consecutive ladder values starting at `start`, never past
@@ -1041,39 +1059,46 @@ where
     Ok(Search::Done(lo))
 }
 
-/// Monotonicity sampling (issue #186): probe a few interior points to detect
-/// non-monotonic behavior. Returns true if monotonicity is verified.
+/// Monotonicity sampling (issue #186): probe a few points strictly between
+/// `failed` (the confirmed first failure) and `hi` (a known failure). In a
+/// monotonic contract every one of them fails too, so only a success is an
+/// anomaly (#601). Samples go out in batches of at most `jobs` (#602).
+/// Returns the first sampled index that succeeded, or `None` when every
+/// sample failed or the run was cancelled (inconclusive). The caller reports
+/// it, because it knows the ramp values behind the indices.
 fn sample_monotonicity<P>(
-    lo: u32,
+    failed: u32,
     hi: u32,
     sample_count: usize,
+    jobs: usize,
     mut probe_batch: P,
-) -> Result<bool, CliError>
+) -> Result<Option<u32>, CliError>
 where
     P: FnMut(&[u32]) -> Result<Option<Vec<bool>>, CliError>,
 {
-    if !ENABLE_MONOTONICITY_CHECK || lo + 1 >= hi {
-        return Ok(true);
+    if !ENABLE_MONOTONICITY_CHECK || failed + 1 >= hi {
+        return Ok(None);
     }
 
-    let gap = hi - lo;
+    let gap = hi - failed;
     let count = sample_count.min((gap - 1) as usize);
     if count == 0 {
-        return Ok(true);
+        return Ok(None);
     }
 
     let samples: Vec<u32> = (1..=count as u32)
-        .map(|i| lo + gap * i / (count as u32 + 1))
+        .map(|i| failed + gap * i / (count as u32 + 1))
         .collect();
 
-    let Some(results) = probe_batch(&samples)? else {
-        return Ok(true); // Treat cancellation as inconclusive
-    };
-
-    // Check for monotonicity: all points between lo and hi should succeed
-    // since lo is a known success. If any fail, there's non-monotonic behavior.
-    // The caller reports it, because it knows the ramp values behind the indices.
-    Ok(results.iter().all(|&ok| ok))
+    for chunk in samples.chunks(jobs.max(1)) {
+        let Some(results) = probe_batch(chunk)? else {
+            return Ok(None);
+        };
+        if let Some(position) = results.iter().position(|&ok| ok) {
+            return Ok(Some(chunk[position]));
+        }
+    }
+    Ok(None)
 }
 
 /// A cancelled run reports its last successful probe without claiming
@@ -2454,29 +2479,24 @@ mod tests {
 
     #[test]
     fn monotonicity_sampling_detects_non_monotonic_behavior() {
-        let mut probe_calls = Vec::new();
-        let mut probe = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
-            probe_calls.push(values.to_vec());
-            // Return false for value 5 to simulate non-monotonic behavior
-            Ok(Some(values.iter().map(|v| *v != 5).collect()))
+        // 5 is the confirmed failure, 10 a known failure; 7 succeeding above
+        // them is a return to success.
+        let probe = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
+            Ok(Some(values.iter().map(|v| *v == 7).collect()))
         };
-
-        // lo=4 (success), hi=10 (failure), sample between them
-        let result = sample_monotonicity(4, 10, 3, &mut probe);
-        assert!(result.is_ok());
-        assert!(!result.unwrap(), "should detect non-monotonic behavior");
+        assert_eq!(sample_monotonicity(5, 10, 3, 1, probe).unwrap(), Some(7));
     }
 
     #[test]
     fn monotonicity_sampling_passes_on_monotonic_data() {
+        // Above the first failure everything keeps failing.
         let monotonic_probe = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
-            // All values in range are successful
-            Ok(Some(values.iter().map(|_| true).collect()))
+            Ok(Some(values.iter().map(|_| false).collect()))
         };
-
-        let result = sample_monotonicity(1, 100, 5, monotonic_probe);
-        assert!(result.is_ok());
-        assert!(result.unwrap(), "should pass on monotonic data");
+        assert_eq!(
+            sample_monotonicity(2, 100, 5, 4, monotonic_probe).unwrap(),
+            None
+        );
     }
 
     #[test]
