@@ -145,8 +145,24 @@ pub struct CliError(pub String);
 
 /// Quotes a user-supplied value (a function or parameter name, a path, a
 /// flag) inside a [`CliError`] message, as `` `value` ``.
+///
+/// Control characters (newlines, tabs, carriage returns and the rest of the
+/// control range) are written as visible escapes such as `\n`, `\t` and
+/// `\u{7}`, so one value cannot split a diagnostic across physical lines.
+/// Other Unicode is kept as written.
 pub fn quote(value: impl std::fmt::Display) -> String {
-    format!("`{value}`")
+    let mut quoted = String::from("`");
+    for ch in value.to_string().chars() {
+        match ch {
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            c if c.is_control() => quoted.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('`');
+    quoted
 }
 
 /// The text `main` writes to stderr for `err`: `prefix` (normally
@@ -244,6 +260,13 @@ mod tests {
             render_error("\x1b[1;31merror:\x1b[0m", &CliError("x".into())),
             "\x1b[1;31merror:\x1b[0m x"
         );
+    }
+
+    #[test]
+    fn quote_renders_control_characters_visibly_and_keeps_unicode() {
+        assert_eq!(quote("a\nb\tc\r"), "`a\\nb\\tc\\r`");
+        assert_eq!(quote("\u{7}bell"), "`\\u{7}bell`");
+        assert_eq!(quote("café/データ.rs"), "`café/データ.rs`");
     }
 
     #[test]
