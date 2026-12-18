@@ -6,8 +6,8 @@ use clap::{Args, ValueEnum};
 use proc_macro2::{LineColumn, Span};
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, BinOp, Block, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, Local, Pat,
-    Signature, Type, Visibility,
+    Attribute, BinOp, Block, Expr, FnArg, ImplItemFn, Item, ItemFn, ItemImpl, ItemMod, Local,
+    Pat, Signature, Type, Visibility,
 };
 use walkdir::{self, WalkDir};
 
@@ -825,10 +825,33 @@ fn collect_file_items<'a>(
                     }
                 }
             }
-            Item::Use(u) => {
-                collect_use_tree(&u.tree, false, address_aliases, i128_aliases);
-            }
             _ => {}
+        }
+    }
+    collect_scope_aliases(&file.items, address_aliases, i128_aliases);
+}
+
+/// Adds the `use` renames and type aliases declared directly in one scope (the
+/// file, or an inline module) to the alias sets that scope inherits (#634).
+///
+/// A type alias declared in the scope replaces an inherited alias of the same
+/// name, so `type Balance = u32;` in a module stops `Balance` from counting as
+/// `i128` there.
+fn collect_scope_aliases(
+    items: &[Item],
+    address_aliases: &mut HashSet<String>,
+    i128_aliases: &mut HashSet<String>,
+) {
+    for item in items {
+        if let Item::Type(t) = item {
+            let name = t.ident.to_string();
+            address_aliases.remove(&name);
+            i128_aliases.remove(&name);
+        }
+    }
+    for item in items {
+        if let Item::Use(u) = item {
+            collect_use_tree(&u.tree, false, address_aliases, i128_aliases);
         }
     }
 
@@ -837,7 +860,7 @@ fn collect_file_items<'a>(
     while changed && passes < 10 {
         changed = false;
         passes += 1;
-        for item in &file.items {
+        for item in items {
             if let Item::Type(t) = item {
                 let name = t.ident.to_string();
                 if type_is_address(&t.ty, address_aliases) {
@@ -982,6 +1005,30 @@ impl<'ast> Visit<'ast> for FunctionVisitor<'_> {
         self.audit_legacy_event_publish(&node.block);
         // Continues into nested items, which are audited as their own functions
         visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        let Some((_, items)) = &node.content else {
+            return visit::visit_item_mod(self, node);
+        };
+        // An inline module sees the aliases of its parent scope plus the ones
+        // it declares itself. The sets are local to the module, so a sibling
+        // module never inherits them and the parent's sets are left as they
+        // were when the module is left (#634).
+        let mut address_aliases = self.address_aliases.clone();
+        let mut i128_aliases = self.i128_aliases.clone();
+        collect_scope_aliases(items, &mut address_aliases, &mut i128_aliases);
+        let mut module = FunctionVisitor {
+            path: self.path.clone(),
+            rules: self.rules,
+            findings: &mut *self.findings,
+            contract_impl: None,
+            contract_impl_suppressed: false,
+            helpers: self.helpers,
+            address_aliases: &address_aliases,
+            i128_aliases: &i128_aliases,
+        };
+        visit::visit_item_mod(&mut module, node);
     }
 
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
@@ -2368,6 +2415,45 @@ pub fn outer(env: Env, owner: Address) {
                 ("missing-ttl-bump", 11),
                 ("unchecked-i128-arithmetic", 8),
             ]
+        );
+    }
+
+    #[test]
+    fn inline_module_aliases_stay_scoped_to_their_declaring_module() {
+        let src = "\
+mod wide {
+    type Balance = i128;
+    pub fn grow(a: Balance, b: Balance) -> Balance {
+        a + b
+    }
+}
+mod narrow {
+    type Balance = u32;
+    pub fn grow(a: Balance, b: Balance) -> Balance {
+        a + b
+    }
+}
+";
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            vec![("unchecked-i128-arithmetic", 4)]
+        );
+    }
+
+    #[test]
+    fn parent_alias_is_restored_after_an_inline_module_that_shadows_it() {
+        let src = "\
+type Balance = i128;
+mod inner {
+    type Balance = u32;
+}
+pub fn grow(a: Balance, b: Balance) -> Balance {
+    a + b
+}
+";
+        assert_eq!(
+            rules_of(src, &[Rule::UncheckedI128Arithmetic]),
+            vec![("unchecked-i128-arithmetic", 6)]
         );
     }
 
