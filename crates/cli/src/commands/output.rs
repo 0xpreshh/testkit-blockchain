@@ -69,6 +69,20 @@ impl Output {
         }
     }
 
+    /// Prints a warning to stderr, unless `--quiet`. Unlike [`Self::note`]
+    /// it never touches stdout, so machine-readable output stays clean.
+    pub fn warn(&self, msg: impl std::fmt::Display) {
+        self.warn_to(&mut std::io::stderr(), msg);
+    }
+
+    /// [`Self::warn`] with the diagnostic stream passed in, so callers and
+    /// tests can check it is kept apart from stdout.
+    pub fn warn_to(&self, err: &mut dyn std::io::Write, msg: impl std::fmt::Display) {
+        if self.verbosity != Verbosity::Quiet {
+            let _ = writeln!(err, "{msg}");
+        }
+    }
+
     /// Prints a diagnostic to stderr, only with `--verbose`.
     pub fn detail(&self, msg: impl std::fmt::Display) {
         if self.verbosity == Verbosity::Verbose {

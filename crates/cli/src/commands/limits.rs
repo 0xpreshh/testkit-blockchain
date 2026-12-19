@@ -330,10 +330,17 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         ramp_plan(args.start, args.step, args.stop, &function.inputs[ramp_index].type_)?;
     let preview = build_args(&env, &function, ramp_index, &bool_defaults, plan.start)?;
     if args.dry_run {
-        println!(
-            "probe {}={} generated arguments: {preview:?}",
-            args.ramp, plan.start
-        );
+        if args.json {
+            println!(
+                "{}",
+                render_dry_run_json(&args, &function, ramp_index, &bool_defaults, plan, &preview)
+            );
+        } else {
+            println!(
+                "probe {}={} generated arguments: {preview:?}",
+                args.ramp, plan.start
+            );
+        }
         return Ok(());
     }
     drop(env);
@@ -351,7 +358,7 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     // Names the current search phase (ladder / refinement / verification)
     // for verbose diagnostics.
     let phase = Cell::new("ladder");
-    let phase_interval = Cell::new(String::new());
+    let phase_interval = std::cell::RefCell::new(String::new());
 
     // Runs one batch of probes concurrently, then logs them in ramp order.
     // Returns `None` when the run is cancelled before the batch starts.
@@ -381,7 +388,7 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
             out.detail(format!(
                 "phase={}{} probe {}={value}: {}",
                 phase.get(),
-                phase_interval.get(),
+                phase_interval.borrow(),
                 args.ramp,
                 result.outcome.label()
             ));
@@ -421,11 +428,11 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
 
     // Find a failing upper bound by doubling. A Vec ramp stops at its item cap.
     phase.set("ladder");
-    phase_interval.set(format!(
+    *phase_interval.borrow_mut() = format!(
         " [{}..={}]",
         plan.value_at(if ENABLE_ZERO_PROBE { 0 } else { 1 }),
         plan.value_at(ceiling_index)
-    ));
+    );
     let (ladder_ok, ladder_failed) =
         match find_ladder_bounds(args.jobs, ceiling_index, &mut probe_batch)? {
             Search::Done(bounds) => bounds,
@@ -439,13 +446,15 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     }
 
     let Some(last_ok) = ladder_ok else {
-        let first = plan.value_at(if ENABLE_ZERO_PROBE { 0 } else { 1 });
-        return Err(CliError(format!(
-            "{} failed even at the smallest ramp value ({first}) for parameter {}; check that \
-             the function succeeds with default arguments (run with --verbose to see each probe), \
-             or pass --start with a value it accepts",
-            quote(&args.function),
-            quote(&args.ramp)
+        let first_index = if ENABLE_ZERO_PROBE { 0 } else { 1 };
+        let first = plan.value_at(first_index);
+        let first_outcome = failure_kinds.get(&first_index);
+        return Err(CliError(format_first_probe_failure(
+            &args.function,
+            &args.ramp,
+            plan,
+            first,
+            first_outcome,
         )));
     };
 
@@ -454,11 +463,11 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     let mut best = last_ok;
     if let Some(hi_start) = ladder_failed {
         phase.set("refinement");
-        phase_interval.set(format!(
+        *phase_interval.borrow_mut() = format!(
             " [{}..={}]",
             plan.value_at(last_ok),
             plan.value_at(hi_start)
-        ));
+        );
         best = match refine_boundary(last_ok, hi_start, args.jobs, &mut probe_batch)? {
             Search::Done(boundary) => boundary,
             Search::Cancelled { last_ok } => {
@@ -469,17 +478,28 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
         // Monotonicity sampling (issue #186) after refinement
         if !CANCELLED.load(Ordering::Relaxed) {
             phase.set("verification");
-            phase_interval.set(format!(
+            *phase_interval.borrow_mut() = format!(
                 " [{}..={}]",
                 plan.value_at(best),
                 plan.value_at(hi_start)
+ fix/limits-search-cap-sampling-warnings
             ));
+            // `best + 1` is the confirmed first failure; a success sampled
+            // above it is a return to success after a known failure (#601).
+            let first_failure = best + 1;
+            if let Some(success) =
+                sample_monotonicity(first_failure, hi_start, 3, args.jobs, &mut probe_batch)?
+            {
+
+            );
             if !sample_monotonicity(best, hi_start, 3, &mut probe_batch)? {
+ main
                 eprintln!(
-                    "warning: potential non-monotonic behavior detected: {} failed between known-success {} and known-failure {}",
+                    "warning: potential non-monotonic behavior detected: {} = {} succeeded above confirmed failure {} = {}",
                     args.ramp,
-                    plan.value_at(best),
-                    plan.value_at(hi_start)
+                    plan.value_at(success),
+                    args.ramp,
+                    plan.value_at(first_failure)
                 );
             }
         }
@@ -508,11 +528,8 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     budget.reset_default();
     let revalidation_args = build_args(&env, &func_spec, ramp_index, &bool_defaults, best_value)?;
     if !invoke_succeeds(&env, &contract_id, &func, revalidation_args) {
-        out.note(format!(
-            "warning: boundary revalidation failed for {} = {best_value}; this may indicate \
-             nondeterministic contract behavior. consider running limits again.",
-            args.ramp
-        ));
+        // Diagnostics go to stderr so `--json` stdout stays one document (#603).
+        out.warn(revalidation_warning(&args.ramp, best_value));
     }
     drop(env);
 
@@ -575,6 +592,14 @@ pub fn run(args: LimitsArgs, out: Output) -> Result<(), CliError> {
     );
 
     Ok(())
+}
+
+/// The warning printed when the boundary fails its recheck (#603).
+fn revalidation_warning(ramp: &str, value: i64) -> String {
+    format!(
+        "warning: boundary revalidation failed for {ramp} = {value}; this may indicate \
+         nondeterministic contract behavior. consider running limits again."
+    )
 }
 
 /// Repeated samples of one resource, summarized. The median of an even count
@@ -948,13 +973,20 @@ fn fold_probe_batch(
     Ok(Some(outcomes))
 }
 
-/// The doubling ladder value after `value`, or `None` past `ceiling`.
+/// The doubling ladder value after `value`, or `None` once `ceiling` has
+/// been reached. When doubling would overshoot a ceiling that falls between
+/// powers of two, the ceiling itself is the last rung (#600), so a capped
+/// search has always probed the final reachable index exactly once.
 fn ladder_successor(value: u32, ceiling: u32) -> Option<u32> {
-    if value == 0 {
-        Some(1).filter(|next| *next <= ceiling)
-    } else {
-        value.checked_mul(2).filter(|next| *next <= ceiling)
+    if value >= ceiling {
+        return None;
     }
+    let next = if value == 0 {
+        1
+    } else {
+        value.saturating_mul(2)
+    };
+    Some(next.min(ceiling))
 }
 
 /// Up to `jobs` consecutive ladder values starting at `start`, never past
@@ -1041,39 +1073,176 @@ where
     Ok(Search::Done(lo))
 }
 
-/// Monotonicity sampling (issue #186): probe a few interior points to detect
-/// non-monotonic behavior. Returns true if monotonicity is verified.
+/// Monotonicity sampling (issue #186): probe a few points strictly between
+/// `failed` (the confirmed first failure) and `hi` (a known failure). In a
+/// monotonic contract every one of them fails too, so only a success is an
+/// anomaly (#601). Samples go out in batches of at most `jobs` (#602).
+/// Returns the first sampled index that succeeded, or `None` when every
+/// sample failed or the run was cancelled (inconclusive). The caller reports
+/// it, because it knows the ramp values behind the indices.
 fn sample_monotonicity<P>(
-    lo: u32,
+    failed: u32,
     hi: u32,
     sample_count: usize,
+    jobs: usize,
     mut probe_batch: P,
-) -> Result<bool, CliError>
+) -> Result<Option<u32>, CliError>
 where
     P: FnMut(&[u32]) -> Result<Option<Vec<bool>>, CliError>,
 {
-    if !ENABLE_MONOTONICITY_CHECK || lo + 1 >= hi {
-        return Ok(true);
+    if !ENABLE_MONOTONICITY_CHECK || failed + 1 >= hi {
+        return Ok(None);
     }
 
-    let gap = hi - lo;
+    let gap = hi - failed;
     let count = sample_count.min((gap - 1) as usize);
     if count == 0 {
-        return Ok(true);
+        return Ok(None);
     }
 
     let samples: Vec<u32> = (1..=count as u32)
-        .map(|i| lo + gap * i / (count as u32 + 1))
+        .map(|i| failed + gap * i / (count as u32 + 1))
         .collect();
 
-    let Some(results) = probe_batch(&samples)? else {
-        return Ok(true); // Treat cancellation as inconclusive
-    };
+    for chunk in samples.chunks(jobs.max(1)) {
+        let Some(results) = probe_batch(chunk)? else {
+            return Ok(None);
+        };
+        if let Some(position) = results.iter().position(|&ok| ok) {
+            return Ok(Some(chunk[position]));
+        }
+    }
+    Ok(None)
+}
 
-    // Check for monotonicity: all points between lo and hi should succeed
-    // since lo is a known success. If any fail, there's non-monotonic behavior.
-    // The caller reports it, because it knows the ramp values behind the indices.
-    Ok(results.iter().all(|&ok| ok))
+/// Formats the diagnostic when the very first probe in a search fails.
+///
+/// Reports the actual starting value, search direction (ascending or
+/// descending), and observed failure classification without assuming
+/// ascending input.
+fn format_first_probe_failure(
+    function: &str,
+    ramp: &str,
+    plan: RampPlan,
+    first_value: i64,
+    outcome: Option<&ProbeExit>,
+) -> String {
+    let direction = if plan.step < 0 {
+        "descending"
+    } else {
+        "ascending"
+    };
+    let cause = match outcome {
+        Some(ProbeExit::ContractRejected) => {
+            " (cause: contract rejected the call [contract_rejected])".to_string()
+        }
+        Some(ProbeExit::HostAborted) => {
+            " (cause: host aborted during invocation [host_aborted])".to_string()
+        }
+        Some(other) => format!(" (cause: {})", other.label()),
+        None => String::new(),
+    };
+    let advice = if plan.step < 0 {
+        "check that the function accepts this starting value (run with --verbose to see each \
+         probe), or pass a different --start / --step"
+    } else {
+        "check that the function succeeds with default arguments (run with --verbose to see each \
+         probe), or pass --start with a value it accepts"
+    };
+    format!(
+        "{} failed at the starting {direction} ramp value ({first_value}) for parameter {}{cause}; \
+         {advice}",
+        quote(function),
+        quote(ramp)
+    )
+}
+
+/// Renders structured JSON output for `--dry-run --json` without launching
+/// any probe process or emitting fictitious resource measurements.
+fn render_dry_run_json(
+    args: &LimitsArgs,
+    function: &ScSpecFunctionV0,
+    ramp_index: usize,
+    bool_defaults: &BTreeMap<String, bool>,
+    plan: RampPlan,
+    preview: &soroban_sdk::Vec<Val>,
+) -> String {
+    let direction = if plan.step < 0 {
+        "descending"
+    } else {
+        "ascending"
+    };
+    let generated_items =
+        matches!(function.inputs[ramp_index].type_, ScSpecTypeDef::Vec(_)).then_some(plan.start);
+    let arguments: Vec<serde_json::Value> = function
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, input)| {
+            let name = input.name.to_utf8_string_lossy();
+            let value = preview
+                .get(idx as u32)
+                .map(|v| format!("{v:?}"))
+                .unwrap_or_default();
+            let source = if idx == ramp_index {
+                "ramp"
+            } else if bool_defaults.contains_key(&name) {
+                "bool_default"
+            } else {
+                "default"
+            };
+            let mut obj = serde_json::json!({
+                "name": name,
+                "type": format!("{:?}", input.type_),
+                "value": value,
+                "source": source,
+            });
+            if let Some(&b) = bool_defaults.get(&name) {
+                obj["bool_override"] = serde_json::json!(b);
+            }
+            if idx == ramp_index && matches!(input.type_, ScSpecTypeDef::Vec(_)) {
+                obj["vector_length"] = serde_json::json!(plan.start);
+            }
+            obj
+        })
+        .collect();
+
+    serde_json::json!({
+        "schema_version": LIMITS_JSON_SCHEMA_VERSION,
+        "dry_run": true,
+        "contract": args.contract.display().to_string(),
+        "function": args.function,
+        "ramp": args.ramp,
+        "ramp_value": plan.start,
+        "step": plan.step,
+        "direction": direction,
+        "generated_items": generated_items,
+        "arguments": arguments,
+    })
+    .to_string()
+}
+
+/// Renders structured JSON output when a search is interrupted after at least
+/// one successful probe, leaving resource measurements explicitly null and
+/// marking the result as partial / unproven.
+fn render_interrupted_json(args: &LimitsArgs, last_ok: i64) -> String {
+    serde_json::json!({
+        "schema_version": LIMITS_JSON_SCHEMA_VERSION,
+        "interrupted": true,
+        "partial": true,
+        "contract": args.contract.display().to_string(),
+        "function": args.function,
+        "ramp": args.ramp,
+        "last_successful": last_ok,
+        "instructions": serde_json::Value::Null,
+        "memory_bytes": serde_json::Value::Null,
+        "measurements": serde_json::Value::Null,
+        "boundary": {
+            "kind": "interrupted",
+            "proven": false,
+        },
+    })
+    .to_string()
 }
 
 /// A cancelled run reports its last successful probe without claiming
@@ -1081,8 +1250,15 @@ where
 fn report_interrupted(args: &LimitsArgs, last_ok: Option<i64>) -> Result<(), CliError> {
     match last_ok {
         Some(value) => {
-            println!("interrupted; last successful {} for {:?}: {value} (partial result, not a proven maximum)", args.ramp, args.function);
-            println!("  resource measurements unavailable after cancellation");
+            if args.json {
+                println!("{}", render_interrupted_json(args, value));
+            } else {
+                println!(
+                    "interrupted; last successful {} for {:?}: {value} (partial result, not a proven maximum)",
+                    args.ramp, args.function
+                );
+                println!("  resource measurements unavailable after cancellation");
+            }
             Ok(())
         }
         None => Err(CliError(format!(
@@ -1105,12 +1281,10 @@ pub fn run_probe(args: ProbeArgs) -> Result<bool, CliError> {
     let (contract_id, env, function, ramp_index) =
         load(&args.contract, &args.function, &args.ramp, args.auth_mode)?;
     validate_bool_defaults(&function, &bool_defaults)?;
- fix/limits-probe-measurement-608-609-610-611
     let mut budget = env.cost_estimate().budget();
     budget.reset_default();
 
     validate_probe_value(&function.inputs[ramp_index].type_, args.value)?;
- main
     let args_vec = build_args(&env, &function, ramp_index, &bool_defaults, args.value)?;
     let func = Symbol::new(&env, &args.function);
     let accepted = invoke_succeeds(&env, &contract_id, &func, args_vec);
@@ -2454,29 +2628,24 @@ mod tests {
 
     #[test]
     fn monotonicity_sampling_detects_non_monotonic_behavior() {
-        let mut probe_calls = Vec::new();
-        let mut probe = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
-            probe_calls.push(values.to_vec());
-            // Return false for value 5 to simulate non-monotonic behavior
-            Ok(Some(values.iter().map(|v| *v != 5).collect()))
+        // 5 is the confirmed failure, 10 a known failure; 7 succeeding above
+        // them is a return to success.
+        let probe = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
+            Ok(Some(values.iter().map(|v| *v == 7).collect()))
         };
-
-        // lo=4 (success), hi=10 (failure), sample between them
-        let result = sample_monotonicity(4, 10, 3, &mut probe);
-        assert!(result.is_ok());
-        assert!(!result.unwrap(), "should detect non-monotonic behavior");
+        assert_eq!(sample_monotonicity(5, 10, 3, 1, probe).unwrap(), Some(7));
     }
 
     #[test]
     fn monotonicity_sampling_passes_on_monotonic_data() {
+        // Above the first failure everything keeps failing.
         let monotonic_probe = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
-            // All values in range are successful
-            Ok(Some(values.iter().map(|_| true).collect()))
+            Ok(Some(values.iter().map(|_| false).collect()))
         };
-
-        let result = sample_monotonicity(1, 100, 5, monotonic_probe);
-        assert!(result.is_ok());
-        assert!(result.unwrap(), "should pass on monotonic data");
+        assert_eq!(
+            sample_monotonicity(2, 100, 5, 4, monotonic_probe).unwrap(),
+            None
+        );
     }
 
     #[test]

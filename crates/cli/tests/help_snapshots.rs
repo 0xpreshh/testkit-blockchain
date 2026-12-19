@@ -83,22 +83,58 @@ fn help_output_matches_snapshots() {
     );
 }
 
-/// A minimal line-by-line diff, enough to point at the changed help text.
+/// A line diff based on the longest common subsequence, so an inserted or
+/// deleted option shows as one `+`/`-` line instead of pairing every later
+/// line with the wrong one (#649). Only changed lines and two lines of
+/// unchanged context around them are printed.
 fn line_diff(expected: &str, actual: &str) -> String {
+    const CONTEXT: usize = 2;
     let expected: Vec<&str> = expected.lines().collect();
     let actual: Vec<&str> = actual.lines().collect();
+
+    // lcs[i][j] is the LCS length of expected[i..] and actual[j..].
+    let mut lcs = vec![vec![0usize; actual.len() + 1]; expected.len() + 1];
+    for i in (0..expected.len()).rev() {
+        for j in (0..actual.len()).rev() {
+            lcs[i][j] = if expected[i] == actual[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+
+    let mut ops: Vec<(char, &str)> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < expected.len() && j < actual.len() {
+        if expected[i] == actual[j] {
+            ops.push((' ', expected[i]));
+            i += 1;
+            j += 1;
+        } else if lcs[i][j + 1] >= lcs[i + 1][j] {
+            ops.push(('+', actual[j]));
+            j += 1;
+        } else {
+            ops.push(('-', expected[i]));
+            i += 1;
+        }
+    }
+    ops.extend(expected[i..].iter().map(|line| ('-', *line)));
+    ops.extend(actual[j..].iter().map(|line| ('+', *line)));
+
+    let mut keep = vec![false; ops.len()];
+    for (k, (op, _)) in ops.iter().enumerate() {
+        if *op != ' ' {
+            let lo = k.saturating_sub(CONTEXT);
+            let hi = (k + CONTEXT).min(ops.len() - 1);
+            keep[lo..=hi].fill(true);
+        }
+    }
+
     let mut diff = String::new();
-    for i in 0..expected.len().max(actual.len()) {
-        match (expected.get(i), actual.get(i)) {
-            (Some(e), Some(a)) if e == a => {}
-            (e, a) => {
-                if let Some(e) = e {
-                    diff.push_str(&format!("-{e}\n"));
-                }
-                if let Some(a) = a {
-                    diff.push_str(&format!("+{a}\n"));
-                }
-            }
+    for (k, (op, line)) in ops.iter().enumerate() {
+        if keep[k] {
+            diff.push_str(&format!("{op}{line}\n"));
         }
     }
     diff
@@ -192,4 +228,22 @@ fn help_documents_defaults_and_limitations() {
         !audit.contains("[`"),
         "rustdoc link syntax leaked into help:\n{audit}"
     );
+}
+
+#[test]
+fn line_diff_shows_one_insertion_with_context() {
+    let expected = "a\nb\nc\nd\ne\nf\ng\n";
+    let actual = "a\nb\nc\nX\nd\ne\nf\ng\n";
+    assert_eq!(line_diff(expected, actual), " b\n c\n+X\n d\n e\n");
+}
+
+#[test]
+fn line_diff_keeps_a_deleted_option_and_a_trailing_change_visible() {
+    let expected = "a\n  --foo\nb\nc\nlast old\n";
+    let actual = "a\nb\nc\nlast new\n";
+    let diff = line_diff(expected, actual);
+    assert!(diff.contains("-  --foo\n"), "{diff}");
+    assert!(diff.contains("-last old\n"), "{diff}");
+    assert!(diff.contains("+last new\n"), "{diff}");
+    assert!(!diff.contains("+b\n") && !diff.contains("+c\n"), "{diff}");
 }

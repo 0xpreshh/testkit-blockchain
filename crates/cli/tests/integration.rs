@@ -319,6 +319,38 @@ fn limits_reports_an_actionable_error_for_an_unknown_function() {
 }
 
 #[test]
+fn limits_dry_run_json_outputs_structured_preview_without_measurements() {
+    let iso = isolated_dir("limits-dry-run-json").expect("isolated temp dir");
+    let wasm = build_isolated_vault_wasm(&iso);
+    let output = run_cli(&[
+        "limits",
+        "--contract",
+        wasm.to_str().unwrap(),
+        "--fn",
+        fixtures::LIMITS_FUNCTION,
+        "--ramp",
+        fixtures::LIMITS_RAMP_PARAMETER,
+        "--start",
+        "3",
+        "--dry-run",
+        "--json",
+    ]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}\nstdout: {stdout}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("dry-run --json should be valid JSON");
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(parsed["function"], fixtures::LIMITS_FUNCTION);
+    assert_eq!(parsed["ramp"], fixtures::LIMITS_RAMP_PARAMETER);
+    assert_eq!(parsed["ramp_value"], 3);
+    assert!(parsed.get("instructions").is_none());
+    assert!(parsed.get("memory_bytes").is_none());
+    assert!(parsed.get("measurements").is_none());
+    assert!(parsed["arguments"].is_array());
+}
+
+#[test]
 fn isolated_temp_dir_is_created_used_and_cleaned_up() {
     let wasm_path;
     {
@@ -859,6 +891,50 @@ fn audit_filters_that_match_no_file_are_an_error() {
         stderr.contains("matches --include/--exclude (4 filtered out)"),
         "{stderr}"
     );
+}
+
+#[test]
+fn audit_rejects_a_non_rust_file_named_as_the_root() {
+    let iso = audit_tree("audit_non_rust_root");
+    let manifest = iso.path.join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"c\"\n").unwrap();
+    let output = run_cli(&["audit", manifest.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("Cargo.toml"), "{stderr}");
+    assert!(stderr.contains(".rs"), "{stderr}");
+}
+
+#[test]
+fn audit_treats_a_fully_pruned_tree_as_empty_input() {
+    let iso = isolated_dir("audit_fully_pruned").expect("temp dir");
+    let root = iso.path.to_str().unwrap().to_string();
+    std::fs::create_dir_all(iso.path.join("generated")).unwrap();
+    std::fs::write(iso.path.join("generated/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let output = run_cli(&["audit", root.as_str(), "--exclude", "generated"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("pruned by --exclude"), "{stderr}");
+
+    // A retained source file is audited and the excluded subtree is not read.
+    std::fs::create_dir_all(iso.path.join("src")).unwrap();
+    std::fs::write(iso.path.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let output = run_cli(&["audit", root.as_str(), "--exclude", "generated", "--json"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("\"finding_count\":0,"), "{stdout}");
+}
+
+#[test]
+fn audit_strict_json_reports_skipped_positions_before_exiting_invalid() {
+    let iso = audit_tree("audit_strict_json");
+    let (output, json) = audit_tree_json(&iso, &["--strict"]);
+    assert_eq!(output.status.code(), Some(2), "{json}");
+    assert!(
+        json.contains("\"skipped\":[{\"file\":\"src/broken.rs\",\"line\":1,\"column\":"),
+        "{json}"
+    );
+    assert!(json.contains("\"finding_count\":"), "{json}");
 }
 
 #[test]

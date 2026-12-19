@@ -104,11 +104,6 @@ Options:
           List built-in audit rules and their IDs, then exit. Reads no
           source files and works in an empty directory
 
-      --list-files
-          List the .rs files the audit would read, one root-relative path
-          per line, then exit. Applies --include and --exclude. Reads no
-          source and reports no findings. Needs a directory PATH, not stdin
-
   -h, --help
           Print help (see a summary with '-h')
 

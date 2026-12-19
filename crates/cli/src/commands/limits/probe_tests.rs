@@ -300,7 +300,6 @@ fn verbose_diagnostics_are_bounded() {
     assert!(stderr.contains("child stderr truncated at 8192 bytes"));
 }
 
- fix/limits-probe-measurement-608-609-610-611
 // --- #608: zero-length Vec ramps must not generate a throwaway element ---
 
 fn vec_of(element: ScSpecTypeDef) -> ScSpecTypeDef {
@@ -428,6 +427,7 @@ fn successful_measurements_return_the_checked_resource_response() {
     )
     .unwrap();
     assert_eq!((instructions, memory_bytes), (11, 22));
+}
 
 #[test]
 fn probe_values_are_checked_against_public_search_bounds() {
@@ -484,12 +484,10 @@ fn later_speculative_errors_do_not_replace_a_known_rejection() {
     )
     .unwrap_err();
     assert!(err.0.contains("timed out"), "{err}");
- main
 }
 
 #[cfg(unix)]
 #[test]
- fix/limits-probe-measurement-608-609-610-611
 fn malformed_measure_response_is_a_controlled_error() {
     let temp = ProbeScratch::create().unwrap();
     let executable = executable_script(temp.path(), "measure-bad", "echo oops");
@@ -504,7 +502,10 @@ fn malformed_measure_response_is_a_controlled_error() {
     )
     .expect_err("malformed response is refused");
     assert!(err.0.contains("measurement response"), "{err}");
+}
 
+#[cfg(unix)]
+#[test]
 fn concurrent_probes_use_independent_scratch_directories() {
     let host = ProbeScratch::create().unwrap();
     let a = executable_script(
@@ -525,5 +526,341 @@ fn concurrent_probes_use_independent_scratch_directories() {
     for result in results {
         assert_eq!(result.unwrap().outcome, ProbeExit::Success);
     }
- main
+}
+
+// --- #606 & #607: first-probe failure message direction and cause ---
+
+#[test]
+fn descending_first_failure_reports_actual_start_and_direction() {
+    let plan = RampPlan { start: 10, step: -2 };
+    let msg = format_first_probe_failure(
+        "transfer_batch",
+        "count",
+        plan,
+        10,
+        Some(&ProbeExit::ContractRejected),
+    );
+    assert!(msg.contains("descending"), "{msg}");
+    assert!(msg.contains("(10)"), "{msg}");
+    assert!(msg.contains("count"), "{msg}");
+    assert!(!msg.contains("smallest"), "{msg}");
+}
+
+#[test]
+fn ascending_zero_start_failure_retains_actionable_advice() {
+    let plan = RampPlan { start: 0, step: 1 };
+    let msg = format_first_probe_failure(
+        "transfer_batch",
+        "count",
+        plan,
+        0,
+        Some(&ProbeExit::ContractRejected),
+    );
+    assert!(msg.contains("ascending"), "{msg}");
+    assert!(msg.contains("(0)"), "{msg}");
+    assert!(msg.contains("--start"), "{msg}");
+    assert!(msg.contains("--verbose"), "{msg}");
+}
+
+#[test]
+fn first_probe_failure_distinguishes_contract_rejection_and_host_abort() {
+    let plan = RampPlan { start: 0, step: 1 };
+    let rejected = format_first_probe_failure(
+        "work",
+        "n",
+        plan,
+        0,
+        Some(&ProbeExit::ContractRejected),
+    );
+    let aborted = format_first_probe_failure(
+        "work",
+        "n",
+        plan,
+        0,
+        Some(&ProbeExit::HostAborted),
+    );
+    assert_ne!(rejected, aborted);
+    assert!(rejected.contains("contract_rejected"), "{rejected}");
+    assert!(aborted.contains("host_aborted"), "{aborted}");
+}
+
+// --- #604: structured partial JSON on interrupted search ---
+
+#[test]
+fn interrupted_json_emits_partial_result_with_null_measurements() {
+    let mut args = fixture_args();
+    args.json = true;
+    let raw = render_interrupted_json(&args, 12);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    assert_eq!(parsed["interrupted"], true);
+    assert_eq!(parsed["partial"], true);
+    assert_eq!(parsed["last_successful"], 12);
+    assert!(parsed["instructions"].is_null());
+    assert!(parsed["memory_bytes"].is_null());
+    assert!(parsed["measurements"].is_null());
+    assert_eq!(parsed["boundary"]["kind"], "interrupted");
+    assert_eq!(parsed["boundary"]["proven"], false);
+
+    // Cancellation before any success still exits unsuccessfully.
+    let err = report_interrupted(&args, None).unwrap_err();
+    assert!(err.0.contains("before any successful probe"), "{err}");
+}
+
+// --- #605: structured JSON output during dry run ---
+
+#[test]
+fn dry_run_json_reports_bool_override_and_vector_length_without_measurements() {
+    use soroban_sdk::xdr::{ScSpecFunctionInputV0, ScSpecTypeDef, ScSpecTypeVec};
+
+    let mut args = fixture_args();
+    args.json = true;
+    args.dry_run = true;
+    args.function = "batch".to_string();
+    args.ramp = "items".to_string();
+
+    let func = ScSpecFunctionV0 {
+        doc: Default::default(),
+        name: "batch".try_into().unwrap(),
+        inputs: vec![
+            ScSpecFunctionInputV0 {
+                doc: Default::default(),
+                name: "flag".try_into().unwrap(),
+                type_: ScSpecTypeDef::Bool,
+            },
+            ScSpecFunctionInputV0 {
+                doc: Default::default(),
+                name: "items".try_into().unwrap(),
+                type_: ScSpecTypeDef::Vec(Box::new(ScSpecTypeVec {
+                    element_type: Box::new(ScSpecTypeDef::U32),
+                })),
+            },
+        ]
+        .try_into()
+        .unwrap(),
+        outputs: Default::default(),
+    };
+
+    let mut bool_defaults = BTreeMap::new();
+    bool_defaults.insert("flag".to_string(), true);
+
+    let env = soroban_sdk::Env::default();
+    let plan = RampPlan { start: 4, step: 1 };
+    let preview = build_args(&env, &func, 1, &bool_defaults, plan.start).unwrap();
+    let raw = render_dry_run_json(&args, &func, 1, &bool_defaults, plan, &preview);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(parsed["function"], "batch");
+    assert_eq!(parsed["ramp"], "items");
+    assert_eq!(parsed["ramp_value"], 4);
+    assert_eq!(parsed["generated_items"], 4);
+    assert!(parsed.get("instructions").is_none());
+    assert!(parsed.get("memory_bytes").is_none());
+    assert!(parsed.get("measurements").is_none());
+
+    let args_arr = parsed["arguments"].as_array().unwrap();
+    assert_eq!(args_arr.len(), 2);
+    assert_eq!(args_arr[0]["name"], "flag");
+    assert_eq!(args_arr[0]["source"], "bool_default");
+    assert_eq!(args_arr[0]["bool_override"], true);
+    assert_eq!(args_arr[1]["name"], "items");
+    assert_eq!(args_arr[1]["source"], "ramp");
+    assert_eq!(args_arr[1]["vector_length"], 4);
+}
+
+/// Every index a ladder search probes, in order, for a probe that fails at
+/// and above `fail_from` (never, when `None`).
+fn ladder_probes(
+    ceiling: u32,
+    jobs: usize,
+    fail_from: Option<u32>,
+) -> (Search<LadderBounds>, Vec<u32>) {
+    let mut seen = Vec::new();
+    let result = find_ladder_bounds(jobs, ceiling, |values: &[u32]| {
+        seen.extend_from_slice(values);
+        Ok(Some(
+            values
+                .iter()
+                .map(|v| fail_from.is_none_or(|limit| *v < limit))
+                .collect(),
+        ))
+    })
+    .unwrap();
+    (result, seen)
+}
+
+fn assert_no_duplicates(seen: &[u32]) {
+    let mut sorted = seen.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), seen.len(), "duplicate probe in {seen:?}");
+}
+
+// #600: a cap between powers of two is itself probed before the search is
+// reported as capped.
+#[test]
+fn ladder_probes_a_cap_between_powers_of_two() {
+    for jobs in [1, 3] {
+        let (result, seen) = ladder_probes(10, jobs, None);
+        assert_eq!(result, Search::Done((Some(10), None)), "jobs {jobs}");
+        assert_eq!(seen, vec![0, 1, 2, 4, 8, 10], "jobs {jobs}");
+
+        let (result, seen) = ladder_probes(10, jobs, Some(10));
+        assert_eq!(result, Search::Done((Some(8), Some(10))), "jobs {jobs}");
+        assert_eq!(seen.last(), Some(&10), "jobs {jobs}");
+        assert_no_duplicates(&seen);
+    }
+}
+
+// #600: zero, power-of-two and descending plans end without a repeated
+// terminal probe.
+#[test]
+fn ladder_terminal_probe_is_never_duplicated() {
+    let (result, seen) = ladder_probes(0, 2, None);
+    assert_eq!(result, Search::Done((Some(0), None)));
+    assert_eq!(seen, vec![0]);
+
+    let (result, seen) = ladder_probes(8, 2, None);
+    assert_eq!(result, Search::Done((Some(8), None)));
+    assert_eq!(seen, vec![0, 1, 2, 4, 8]);
+
+    // 100, 90, ..., 0: index 10 is the last reachable value, 0.
+    let (plan, ceiling) = ramp_plan(100, -10, Some(0), &ScSpecTypeDef::U32).unwrap();
+    assert_eq!(ceiling, 10);
+    let (result, seen) = ladder_probes(ceiling, 1, None);
+    assert_eq!(result, Search::Done((Some(10), None)));
+    assert_eq!(seen, vec![0, 1, 2, 4, 8, 10]);
+    assert_no_duplicates(&seen);
+    assert_eq!(plan.value_at(10), 0);
+}
+
+/// Ladder + refinement + sampling for a probe that succeeds up to
+/// `threshold`, the way `run` chains them. Returns the boundary, the
+/// sampled anomaly and every sampling batch.
+fn search_and_sample(
+    threshold: u32,
+    ceiling: u32,
+    jobs: usize,
+    probe: impl Fn(u32) -> bool,
+) -> (u32, Option<u32>, Vec<Vec<u32>>) {
+    let mut batch = |values: &[u32]| -> Result<Option<Vec<bool>>, CliError> {
+        Ok(Some(values.iter().map(|v| probe(*v)).collect()))
+    };
+    let Search::Done((Some(lo), Some(hi))) = find_ladder_bounds(jobs, ceiling, &mut batch).unwrap()
+    else {
+        panic!("expected a bracket around {threshold}");
+    };
+    let Search::Done(best) = refine_boundary(lo, hi, jobs, &mut batch).unwrap() else {
+        panic!("refinement cancelled");
+    };
+    let mut batches = Vec::new();
+    let anomaly = sample_monotonicity(best + 1, hi, 3, jobs, |values: &[u32]| {
+        batches.push(values.to_vec());
+        Ok(Some(values.iter().map(|v| probe(*v)).collect()))
+    })
+    .unwrap();
+    (best, anomaly, batches)
+}
+
+// #601: failures above a clean threshold are expected, not anomalous.
+#[test]
+fn clean_threshold_yields_no_monotonicity_warning() {
+    for jobs in [1, 2, 4] {
+        let (best, anomaly, _) = search_and_sample(5, 8, jobs, |v| v <= 5);
+        assert_eq!(best, 5, "jobs {jobs}");
+        assert_eq!(anomaly, None, "jobs {jobs}");
+    }
+    // Samples sit strictly above the confirmed failure (6) and below 8.
+    assert_eq!(
+        sample_monotonicity(6, 8, 3, 1, |values: &[u32]| {
+            assert_eq!(values, &[7]);
+            Ok(Some(vec![false]))
+        })
+        .unwrap(),
+        None
+    );
+}
+
+// #601: a success sampled above a confirmed failing index is reported.
+#[test]
+fn success_above_confirmed_failure_is_reported() {
+    for jobs in [1, 2] {
+        let anomaly = sample_monotonicity(6, 20, 3, jobs, |values: &[u32]| {
+            Ok(Some(values.iter().map(|v| *v == 13).collect()))
+        })
+        .unwrap();
+        assert_eq!(anomaly, Some(13), "jobs {jobs}");
+    }
+}
+
+// #602: sampling never runs more probes at once than --jobs, and the job
+// count does not change which points are sampled or the conclusion.
+#[test]
+fn sampling_honors_the_jobs_cap() {
+    let mut conclusions = Vec::new();
+    for jobs in [1, 2] {
+        let mut batches: Vec<Vec<u32>> = Vec::new();
+        let anomaly = sample_monotonicity(0, 16, 3, jobs, |values: &[u32]| {
+            batches.push(values.to_vec());
+            Ok(Some(values.iter().map(|_| false).collect()))
+        })
+        .unwrap();
+        let widest = batches.iter().map(Vec::len).max().unwrap();
+        assert_eq!(widest, jobs, "jobs {jobs}");
+        assert_eq!(batches.concat(), vec![4, 8, 12], "jobs {jobs}");
+        conclusions.push(anomaly);
+    }
+    assert_eq!(conclusions, vec![None, None]);
+}
+
+// #603: the revalidation warning names the value and stays off the JSON
+// stream, which parses as exactly one document in every verbosity.
+#[test]
+fn revalidation_warning_stays_off_the_json_stream() {
+    use crate::commands::output::Verbosity;
+
+    let warning = revalidation_warning("amount", 42);
+    assert!(warning.contains("amount = 42"), "{warning}");
+
+    let args = LimitsArgs {
+        json: true,
+        ..fixture_args()
+    };
+    let cost = Measured {
+        instructions: Spread::of(vec![100]),
+        memory_bytes: Spread::of(vec![200]),
+    };
+    let stdout = render_json(
+        &args,
+        42,
+        &cost,
+        Some(43),
+        Some("contract_rejected"),
+        100,
+        None,
+    );
+    let mut stream = serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>();
+    assert_eq!(stream.next().unwrap().unwrap()["last_successful"], 42);
+    assert!(
+        stream.next().is_none(),
+        "stdout must hold one JSON document"
+    );
+    assert!(!stdout.contains("warning"));
+
+    // The warning goes to the diagnostic stream in normal and verbose modes
+    // and is silenced only by --quiet; stdout keeps just the document.
+    for verbosity in [Verbosity::Normal, Verbosity::Verbose, Verbosity::Quiet] {
+        let out = Output {
+            verbosity,
+            color: false,
+        };
+        let mut stderr = Vec::new();
+        out.warn_to(&mut stderr, &warning);
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(
+            stderr.contains("amount = 42"),
+            verbosity != Verbosity::Quiet,
+            "{verbosity:?}"
+        );
+    }
 }
