@@ -300,21 +300,42 @@ fn match_segments(glob: &[String], path: &[&str]) -> bool {
 /// (its whole UTF-8 sequence), and `*` only stops at character boundaries,
 /// so a multibyte filename is never split. Other glob bytes are compared
 /// literally; globs are expected to be ASCII.
+///
+/// Iterative with a single backtrack point (the most recent `*`), so the work
+/// is bounded by `glob.len() * name.len()` however many stars the glob has.
+/// A recursive matcher re-explores the same suffixes for every star and is
+/// exponential on patterns like `*a*a*a*b` against a long run of `a`s (#632).
 fn match_segment(glob: &[u8], name: &[u8]) -> bool {
-    match glob.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len())
-            .filter(|&skip| name.get(skip).is_none_or(|&b| b & 0xC0 != 0x80))
-            .any(|skip| match_segment(rest, &name[skip..])),
-        Some((b'?', rest)) => match name.first() {
-            None => false,
-            Some(&first) => {
-                let len = utf8_char_len(first).min(name.len());
-                match_segment(rest, &name[len..])
+    let (mut g, mut n) = (0, 0);
+    // (glob index just after the last `*`, name index where that `*` began)
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match glob.get(g) {
+            Some(b'*') => {
+                star = Some((g + 1, n));
+                g += 1;
             }
-        },
-        Some((c, rest)) => name.first() == Some(c) && match_segment(rest, &name[1..]),
+            Some(b'?') => {
+                n += utf8_char_len(name[n]).min(name.len() - n);
+                g += 1;
+            }
+            Some(&c) if c == name[n] => {
+                g += 1;
+                n += 1;
+            }
+            _ => match star {
+                // Let the last `*` absorb one more whole character and retry.
+                Some((resume, from)) => {
+                    let len = utf8_char_len(name[from]).min(name.len() - from);
+                    star = Some((resume, from + len));
+                    g = resume;
+                    n = from + len;
+                }
+                None => return false,
+            },
+        }
     }
+    glob[g..].iter().all(|&c| c == b'*')
 }
 
 /// Byte length of the UTF-8 sequence that starts with `first`. Continuation
@@ -861,11 +882,13 @@ fn collect_file_items<'a>(
         }
     }
 
+    // Resolve to a fixed point, whatever the declaration order (#633). Each
+    // pass only adds names to the sets, and there are finitely many type
+    // items, so this terminates; a cycle with no concrete base never gets
+    // classified.
     let mut changed = true;
-    let mut passes = 0;
-    while changed && passes < 10 {
+    while changed {
         changed = false;
-        passes += 1;
         for item in &file.items {
             if let Item::Type(t) = item {
                 let name = t.ident.to_string();
@@ -3513,5 +3536,93 @@ impl Contract {
         assert_eq!(value["rules"].as_array().map(Vec::len), Some(0));
         assert_eq!(value["finding_count"].as_u64(), Some(0));
         assert_eq!(value["disclaimer"].as_str(), Some(DISCLAIMER));
+    }
+
+    fn match_segment_reference(glob: &[u8], name: &[u8]) -> bool {
+        match glob.split_first() {
+            None => name.is_empty(),
+            Some((b'*', rest)) => (0..=name.len())
+                .filter(|&skip| name.get(skip).is_none_or(|&b| b & 0xC0 != 0x80))
+                .any(|skip| match_segment_reference(rest, &name[skip..])),
+            Some((b'?', rest)) => match name.first() {
+                None => false,
+                Some(&first) => {
+                    let len = utf8_char_len(first).min(name.len());
+                    match_segment_reference(rest, &name[len..])
+                }
+            },
+            Some((c, rest)) => name.first() == Some(c) && match_segment_reference(rest, &name[1..]),
+        }
+    }
+
+    fn all_strings(alphabet: &[&str], max_len: usize) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..max_len {
+            let next: Vec<String> = frontier
+                .iter()
+                .flat_map(|s| alphabet.iter().map(move |a| format!("{s}{a}")))
+                .collect();
+            out.extend(next.iter().cloned());
+            frontier = next;
+        }
+        out
+    }
+
+    #[test]
+    fn segment_matcher_agrees_with_the_reference_on_all_short_inputs() {
+        let globs = all_strings(&["a", "*", "?"], 4);
+        let names = all_strings(&["a", "b", "é"], 4);
+        for glob in &globs {
+            for name in &names {
+                assert_eq!(
+                    match_segment(glob.as_bytes(), name.as_bytes()),
+                    match_segment_reference(glob.as_bytes(), name.as_bytes()),
+                    "glob {glob:?} against name {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn segment_matcher_handles_a_long_repeated_star_mismatch() {
+        // With forty stars and a final `b` that never appears, the recursive
+        // reference would try every split of the 2000-byte name. The
+        // single-pass matcher does a bounded amount of work and returns.
+        let name = "a".repeat(2000);
+        let mismatch = format!("{}b", "*a".repeat(40));
+        assert!(!match_segment(mismatch.as_bytes(), name.as_bytes()));
+        let match_all = "*a".repeat(40);
+        assert!(match_segment(match_all.as_bytes(), name.as_bytes()));
+    }
+
+    fn collect_aliases(src: &str) -> (HashSet<String>, HashSet<String>) {
+        let file = syn::parse_file(src).expect("test source parses");
+        let mut helpers = HashMap::new();
+        let mut address_aliases = HashSet::new();
+        let mut i128_aliases = HashSet::new();
+        collect_file_items(&file, &mut helpers, &mut address_aliases, &mut i128_aliases);
+        (address_aliases, i128_aliases)
+    }
+
+    #[test]
+    fn long_alias_chain_is_recognised_in_either_source_order() {
+        let mut lines = vec!["type L0 = i128;\n".to_string()];
+        lines.extend((1..=12).map(|i| format!("type L{i} = L{};\n", i - 1)));
+        let forward: String = lines.concat();
+        let reverse: String = lines.iter().rev().cloned().collect();
+        for src in [forward, reverse] {
+            let (_, i128_aliases) = collect_aliases(&src);
+            for i in 0..=12 {
+                assert!(i128_aliases.contains(&format!("L{i}")), "L{i} missing in:\n{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn alias_cycle_without_a_concrete_base_is_not_classified() {
+        let (address_aliases, i128_aliases) = collect_aliases("type A = B;\ntype B = A;\n");
+        assert!(address_aliases.is_empty());
+        assert!(i128_aliases.is_empty());
     }
 }

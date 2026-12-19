@@ -41,23 +41,29 @@ fn read(rel: &str) -> String {
 }
 
 /// `(fence language, body)` for every fenced block in `README.md`.
+///
+/// A fence opens on a line whose first non-blank text is three backticks and
+/// closes on a line that is only three backticks, so backticks inside prose
+/// or an example body never split a block (#650). An unclosed fence panics
+/// with the line it opened on rather than absorbing the rest of the document.
 fn fenced_blocks(readme: &str) -> Vec<(String, String)> {
-    // `split("```")` yields [pre, fence+body, post, fence+body, post, ...];
-    // every odd index is one fence+body chunk.
-    let chunks: Vec<&str> = readme.split("```").collect();
     let mut out = Vec::new();
-    let mut i = 1;
-    while i < chunks.len() {
-        let chunk = chunks[i];
-        let (lang, body) = match chunk.find('\n') {
-            Some(pos) => (
-                chunk[..pos].trim().to_string(),
-                chunk[pos + 1..].to_string(),
-            ),
-            None => (chunk.trim().to_string(), String::new()),
-        };
-        out.push((lang, body));
-        i += 2;
+    // (opening line number, fence language, body so far)
+    let mut open: Option<(usize, String, String)> = None;
+    for (index, line) in readme.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if open.is_some() && trimmed.trim_end() == "```" {
+            let (_, lang, body) = open.take().expect("fence is open");
+            out.push((lang, body));
+        } else if let Some(current) = open.as_mut() {
+            current.2.push_str(line);
+            current.2.push('\n');
+        } else if let Some(info) = trimmed.strip_prefix("```") {
+            open = Some((index + 1, info.trim().to_string(), String::new()));
+        }
+    }
+    if let Some((line, lang, _)) = open {
+        panic!("README.md fenced block (```{lang}) opened at line {line} is never closed");
     }
     out
 }
@@ -434,4 +440,26 @@ fn readme_json_schema_example_matches_the_cli_contract() {
         coverage_src.contains("coverage.json"),
         "coverage.rs must write the `coverage.json` path the README's jq snippet reads"
     );
+}
+
+#[test]
+fn fenced_blocks_ignore_inline_backticks_in_prose() {
+    let readme = "Run ```sh``` inline in a sentence.\n\n```sh\nsoroban-testkit --help\n```\n";
+    assert_eq!(
+        fenced_blocks(readme),
+        vec![("sh".to_string(), "soroban-testkit --help\n".to_string())]
+    );
+}
+
+#[test]
+fn fenced_blocks_keep_the_language_after_inline_fence_text() {
+    let readme = "Text with ``` inside.\n```rust\nlet x = 1;\n```\n```text\nout\n```\n";
+    let langs: Vec<String> = fenced_blocks(readme).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(langs, ["rust", "text"]);
+}
+
+#[test]
+#[should_panic(expected = "opened at line 3")]
+fn unclosed_fence_reports_where_it_opened() {
+    fenced_blocks("intro\n\n```sh\ncargo test\n");
 }
